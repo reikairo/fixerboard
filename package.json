@@ -1,0 +1,31 @@
+{
+  "name": "fixerboard",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "import": "node src/import.ts",
+    "test": "node --test",
+    "start": "node src/start.ts",
+    "check": "tsc --noEmit",
+    "test:browser": "node checks/browser.mjs",
+    "build:web": "node client/build.mjs",
+    "postinstall": "npm run build:web",
+    "pretest:browser": "npm run build:web"
+  },
+  "dependencies": {
+    "@simplewebauthn/server": "^14.2.0",
+    "csv-parse": "7.0.3",
+    "markdown-it": "^15.0.3",
+    "postgres": "^4.3.0"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.6.3",
+    "@playwright/test": "^1.65.2",
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
+  },
+  "license": "MIT"
+}

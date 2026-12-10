@@ -1,0 +1,76 @@
+CREATE TABLE IF NOT EXISTS tracker_projects (name text PRIMARY KEY);
+INSERT INTO tracker_projects(name) SELECT DISTINCT project FROM tracker_issues ON CONFLICT DO NOTHING;
+CREATE TABLE IF NOT EXISTS tracker_report_prefixes (
+  prefix text PRIMARY KEY CHECK (prefix ~ '^[A-Z][A-Z0-9]*$' AND prefix <> 'FB'),
+  project text NOT NULL REFERENCES tracker_projects(name)
+);
+INSERT INTO tracker_report_prefixes(prefix, project)
+SELECT split_part(source_id, '-', 1), min(project) FROM tracker_issues
+WHERE source_id ~ '^[A-Z][A-Z0-9]*-[0-9]+$' AND source_id NOT LIKE 'FB-%'
+GROUP BY split_part(source_id, '-', 1) HAVING count(DISTINCT project) = 1
+ON CONFLICT DO NOTHING;
+CREATE TABLE IF NOT EXISTS tracker_iterations (
+  id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  project text NOT NULL REFERENCES tracker_projects,
+  name text NOT NULL,
+  UNIQUE(project, name),
+  UNIQUE(project, id)
+);
+ALTER TABLE tracker_issues ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'open'
+  CHECK (status IN ('open','active','deferred','done'));
+ALTER TABLE tracker_issues ADD COLUMN IF NOT EXISTS assignee text;
+ALTER TABLE tracker_issues ADD COLUMN IF NOT EXISTS next_step text NOT NULL DEFAULT '';
+ALTER TABLE tracker_issues ADD COLUMN IF NOT EXISTS component text NOT NULL DEFAULT '';
+ALTER TABLE tracker_issues ADD COLUMN IF NOT EXISTS severity integer NOT NULL DEFAULT 0 CHECK (severity BETWEEN 0 AND 3);
+ALTER TABLE tracker_issues ADD COLUMN IF NOT EXISTS version text NOT NULL DEFAULT '';
+ALTER TABLE tracker_issues ADD COLUMN IF NOT EXISTS guest_visible boolean NOT NULL DEFAULT false;
+ALTER TABLE tracker_issues ADD COLUMN IF NOT EXISTS iteration_id integer REFERENCES tracker_iterations;
+ALTER TABLE tracker_issues ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
+ALTER TABLE tracker_issues ADD COLUMN IF NOT EXISTS revision integer NOT NULL DEFAULT 1;
+CREATE INDEX IF NOT EXISTS tracker_queue ON tracker_issues(project,status,assignee);
+CREATE INDEX IF NOT EXISTS tracker_search ON tracker_issues USING gin
+  (to_tsvector('simple', title || ' ' || description));
+CREATE TABLE IF NOT EXISTS tracker_events (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  issue_id bigint NOT NULL REFERENCES tracker_issues,
+  actor text NOT NULL, kind text NOT NULL, body text NOT NULL, guest_visible boolean NOT NULL DEFAULT false,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS tracker_history ON tracker_events(issue_id,id);
+CREATE TABLE IF NOT EXISTS tracker_files (
+  event_id bigint PRIMARY KEY REFERENCES tracker_events,
+  name text NOT NULL, content bytea NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tracker_shares (
+  id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  project text NOT NULL REFERENCES tracker_projects,
+  label text NOT NULL, digest text UNIQUE NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS tracker_credentials (
+  id text PRIMARY KEY, public_key text NOT NULL, counter bigint NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS tracker_challenges (
+  token text PRIMARY KEY, kind text NOT NULL, challenge text NOT NULL,
+  expires_at timestamptz NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tracker_sessions (
+  id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  digest text NOT NULL UNIQUE, label text NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS tracker_snapshots (
+  id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  issue_id bigint NOT NULL REFERENCES tracker_issues,
+  url text NOT NULL, payload jsonb NOT NULL, fetched_at timestamptz NOT NULL DEFAULT now(),
+  publicly_readable boolean NOT NULL, guest_visible boolean NOT NULL DEFAULT false,
+  UNIQUE(issue_id,url)
+);
+CREATE TABLE IF NOT EXISTS tracker_vectors (
+  doc_key text NOT NULL, model text NOT NULL, digest text NOT NULL, embedding real[] NOT NULL,
+  PRIMARY KEY(doc_key,model)
+);
+DELETE FROM tracker_vectors WHERE model IN ('intfloat/multilingual-e5-small','BAAI/bge-m3');
+CREATE SEQUENCE IF NOT EXISTS tracker_source_seq;
+CREATE TABLE IF NOT EXISTS tracker_nonces (
+  device text NOT NULL, nonce text NOT NULL, expires_at timestamptz NOT NULL, PRIMARY KEY(device,nonce)
+);
+CREATE INDEX IF NOT EXISTS tracker_nonce_expiry ON tracker_nonces(expires_at);

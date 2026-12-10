@@ -1,0 +1,165 @@
+# FixerBoard
+
+A private issue tracker for people and agents. The browser opens a sortable table with expandable descriptions. Each issue also has a permanent URL, history, comments, attachments, assignee and iteration. Select rows across pages to plan an iteration or assign a batch. Claiming a task is atomic. Deferring it keeps its assignee and a note explaining where to resume. The team view lists active and deferred work by person.
+
+## Run locally
+
+With Node.js 24 or later and OpenSSL installed, run these commands from the checkout. The local setup uses embedded PostgreSQL (PGlite) and stores the board and its owner setup code outside the checkout.
+
+```sh
+npm ci
+umask 077
+mkdir -p "$HOME/.local/share/fixerboard"
+export FIXERBOARD_LOCAL_DB="$HOME/.local/share/fixerboard/db"
+export FIXERBOARD_BOOTSTRAP_FILE="$HOME/.local/share/fixerboard/owner-setup"
+test -s "$FIXERBOARD_BOOTSTRAP_FILE" || openssl rand -hex 32 > "$FIXERBOARD_BOOTSTRAP_FILE"
+unset DATABASE_URL
+npm start
+```
+
+Open **http://localhost:3040** in a browser that supports passkeys. Expand **Set up owner access**, enter the code from the `owner-setup` file and register your passkey. Under **Projects**, create your first project. Open **Issues**, choose **+ New issue**, then search for a word from its title. Text search works immediately. Semantic search is optional and requires the model setup below.
+
+Stop the server with Ctrl-C. To reopen the same board, start it with the same environment and directory. Stop it before running the importer or offline indexer against that PGlite directory. Only one process can open it at a time.
+
+## Deploy with PostgreSQL
+
+Use Node.js 24 or later. Give FixerBoard its own PostgreSQL database and role. The role must be able to create tables, indexes and sequences in that database. Application startup applies the schema. Configure these variables in a secret file readable by the service account.
+
+| Variable | Value |
+| --- | --- |
+| DATABASE_URL | PostgreSQL connection URL |
+| FIXERBOARD_ORIGIN | Browser origin, e.g. https://tracker.example.org |
+| PORT | Loopback HTTP port, default 3040 |
+| FIXERBOARD_API_ORIGIN | Optional separate HTTPS origin for signed agent requests. Point this hostname at the same loopback backend. |
+| FIXERBOARD_BOOTSTRAP_FILE | Absolute path to a file containing a random initial setup code, at least 32 characters |
+| FIXERBOARD_OWNER | Display name of the owner, default Owner |
+| FIXERBOARD_MACHINES | Optional absolute path to JSON mapping trusted machine IDs to PEM public keys |
+| GITHUB_READ_TOKEN | Optional fine-grained read-only token for repositories the owner may import |
+
+Place the setup code in the private file named by `FIXERBOARD_BOOTSTRAP_FILE` (generate it with `openssl rand -hex 32`). From the checkout, install the runtime dependencies and start the server with the environment file:
+
+```sh
+npm ci --omit=dev
+node --env-file=/etc/fixerboard/service.env src/start.ts
+```
+
+The server listens on 127.0.0.1. On the intended host, point a dedicated DNS name at Caddy and add a site block. For Linux with systemd, [deploy/fixerboard.service](deploy/fixerboard.service) assumes a dedicated fixerboard account, application files in /opt/fixerboard and Node 24 at /usr/bin/node. Adjust those paths for the host and grant the service account read access to its configuration. Back up the database with your usual PostgreSQL tooling. It contains attachments, discussions and authentication records.
+
+```caddyfile
+tracker.example.org {
+    reverse_proxy 127.0.0.1:3040
+}
+```
+
+Open the configured origin, expand **Set up owner access**, enter the setup code and register a passkey. The code stops working after the first registration. Keep a second passkey using **Access → Add passkey**. Browser sessions persist across restarts, renew when used, and can be revoked by device. Browsers may clear cookies on their own. Logout invalidates the session on the server.
+
+The install step assembles the browser script locally. Run `npm run build:web` after changing client code or installing with lifecycle scripts disabled.
+
+## Sharing and GitHub
+
+The owner can create several separately revocable read-only URLs per project. In each card, choose **Share with guests** to include it in the guest list. New cards, comments and attachments are internal by default. The guest view searches only guest-visible content. Copying a link gives its holder read access until revoked. Link tokens travel in the URL fragment and are exchanged for an HTTP-only cookie.
+
+Save a GitHub issue as a link or fetch a local snapshot of its description and discussion. Reading the card uses local data. Fetching and refreshing are explicit actions. Anonymous GitHub reads establish whether the source is public at fetch time. A private GitHub token can be used only by the owner. Public snapshots can appear on guest-visible cards. Private snapshots stay internal. An upstream visibility change can only be discovered on refresh.
+
+## Agent access
+
+Each trusted Mac gets a P-256 key generated by its Secure Enclave. Only its public key is enrolled on the server. Possession of the sealed client file on a different machine is insufficient to sign a request. Agents on the same trusted Mac supply their own display names. Each signature covers the actor, origin, time, nonce, HTTP method, exact path and body. The server rejects repeats and accepts at most 90 seconds of clock skew. Removing a machine from the key map and restarting the service revokes it.
+
+```sh
+swiftc agent/device.swift -o /private/path/fb-device
+umask 077
+/private/path/fb-device enroll /private/path/mac.sealed > /private/path/mac.pub
+```
+
+On the server, store the public PEM value under a chosen device ID in the FIXERBOARD_MACHINES JSON object. Restart after changes. On the Mac, set FIXERBOARD_DEVICE to that ID, FIXERBOARD_ACTOR to the agent name, FIXERBOARD_SIGNER and FIXERBOARD_SEALED_KEY to the absolute paths and FIXERBOARD_ORIGIN to the agent API origin (the browser origin in a single-host installation). No API credential is shared with browsers.
+
+```sh
+node agent/request.ts GET '/api/issues?project=Workbench&free=1'
+printf '%s' '{"action":"claim"}' | node agent/request.ts POST /api/issues/42
+printf '%s' '{"action":"defer","note":"Compare the saved rendering with the reference."}' | node agent/request.ts POST /api/issues/42
+node agent/request.ts GET '/api/issues?assignee=Alpha&status=deferred'
+node agent/request.ts GET /api/people
+```
+
+A conflicting claim returns HTTP 409 and identifies the existing assignee. The owner may assign or release work through the browser. Workflow changes and comments are recorded under the authenticated actor.
+
+### Classify issues in batches
+
+Read `GET /api/issues?project=Workbench&include=description&sort=source&page=1` for up to 50 issues with their descriptions. Member responses include each issue's current revision. Keep the same sort order while paging.
+
+Send up to 1,000 distinct issue IDs to `POST /api/batch` in one transaction. Each item requires its revision and at least one of `component` and `severity`. Omitted fields keep their values. Severity uses 0 (Unrated), 1 (Low), 2 (Medium) and 3 (High).
+
+```json
+{"action":"classify","items":[{"id":42,"revision":7,"component":"CSV","severity":2},{"id":51,"revision":3,"severity":1}]}
+```
+
+The response reports `updated` and `unchanged` counts. Each changed card records the actor and field changes in its team history. On HTTP 409 the `conflicts` array identifies stale IDs and the entire batch is rolled back. Reread those cards before retrying.
+
+## Duplicate search
+
+Text search is available immediately. Semantic search runs **Qwen/Qwen3-Embedding-4B** locally through llama.cpp. The index stores normalized 2560-dimensional vectors from overlapping passages of issue text and comments, including closed issues and saved GitHub discussions. Queries use a retrieval instruction. Documents are embedded as written. The database compares vectors using pgvector if installed or PostgreSQL arrays otherwise.
+
+Use the official Q4_K_M GGUF from the [pinned Qwen release](https://huggingface.co/Qwen/Qwen3-Embedding-4B-GGUF/tree/f4602530db1d980e16da9d7d3a70294cf5c190be). The file is `Qwen3-Embedding-4B-Q4_K_M.gguf`, SHA-256 `2b0cf8f17b4c723c27303015383c27ec4bf2d8314bb677d05e920dd70bb0f16b`. Install it as `/opt/fixerboard/qwen/model.gguf` and unpack [llama.cpp b13121](https://github.com/ggml-org/llama.cpp/releases/tag/b13121) in `/opt/fixerboard/qwen/runtime`. The example in `deploy/fixerboard-embeddings.service` runs one CPU slot with two threads, last-token pooling and weight repacking disabled. The model alias and index key include the quantization (`Qwen/Qwen3-Embedding-4B-Q4_K_M`). The service account owns the private Unix socket. Install and start this unit before enabling browser semantic search.
+
+Set `FIXERBOARD_EMBEDDING_SOCKET=/run/fixerboard-embeddings/model.sock` in the FixerBoard service environment and restart the application. It uses system Python 3 (or `FIXERBOARD_PYTHON`) with only the standard library. Leave the socket unset for text-only installations. The app checks for new or edited fragments every minute. On upgrade it retires old model vectors and shows index coverage until all current fragments are ready. Guest counts and results include only shared content in their project.
+
+For a trusted indexing machine, point the same environment variable at its local llama-server socket. Use the same model, alias, normalization, pooling and context settings as the service.
+
+```sh
+python3 agent/semantic.py index
+python3 agent/semantic.py search 'Example Engine' 'A multiline field changes after saving the document'
+```
+
+**Text** uses the existing word and substring search. **Semantic** returns up to 50 closest indexed issues within the active filters. **Combined** merges those candidates with all text matches using reciprocal rank fusion. Results initially follow relevance unless a column sort is selected.
+
+For an installation without the server-side indexer, run the incremental indexer after a bulk import. The search command also indexes pending changes before comparing candidates. For initial offline database administration add `--offline` before the subcommand. Match results are candidates for comparison. Creating, closing and linking issues remain explicit actions.
+
+## Import and verification
+
+Create projects under **Projects**. A new database starts with an empty project list. Give the project a report prefix when creating it, or choose **Add report prefix** later. For example, assign `ENG` to Example Engine and `WORK2` to Workbench. Each prefix belongs to one project. Existing installations recover unambiguous prefixes from imported issue IDs. FixerBoard reserves `FB` for issues created on the board.
+
+Both import commands read the prefix mappings from the initialized database selected by `DATABASE_URL` or `FIXERBOARD_LOCAL_DB`. A dry run reads the report without inserting issues. An unknown prefix aborts the whole import.
+
+The importer accepts UTF-8 CSV, JSON and Markdown. Use a `.csv` or `.json` filename for structured input. Each record requires `source_id`, `title` and `description`. The ID prefix determines the project. The optional boolean `withdrawn` defaults to false.
+
+CSV uses a header row. Double-quote a field containing commas, newlines or quotes, and double each literal quote within it. An empty `withdrawn` cell defaults to false.
+
+```csv
+source_id,title,description,withdrawn
+ENG-001,Search skips a row,"Run the search, then scroll.
+The last row shows ""Loading"".",false
+```
+
+JSON uses an array of objects:
+
+```json
+[{"source_id":"WORK2-002","title":"Toolbar wraps","description":"Review confirmed the layout was intentional.","withdrawn":true}]
+```
+
+In Markdown, each finding starts with its ID and title in a heading, followed by its description. To import a withdrawn finding, put `[withdrawn]` before its ID:
+
+```markdown
+## ENG-001. Search skips the last result
+
+The last matching row is missing.
+
+## [withdrawn] WORK2-002. Toolbar wraps after resizing
+
+Review confirmed the layout was intentional.
+```
+
+An unmarked finding is open on import, regardless of the words in its title. When importing an older report into a fresh database, mark its withdrawn findings explicitly. Reimporting skips existing IDs and preserves their state and edits. Keep reports and database files outside the source repository.
+
+```sh
+npm run import -- --dry-run /path/to/report.csv
+npm run import -- /path/to/report.csv
+npm ci
+npm run check
+npm test
+npx playwright install chromium
+npm run test:browser
+```
+
+The browser test registers a virtual passkey and exercises the owner and guest flows in a disposable database. To test the production driver, set FIXERBOARD_TEST_DATABASE_URL to a dedicated **empty test database** before running the workspace tests. The suite creates fixtures there.
+
+[MIT License](LICENSE)

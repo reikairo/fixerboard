@@ -1,0 +1,21 @@
+[Unit]
+Description=FixerBoard Qwen3 embedding service
+
+[Service]
+User=fixerboard
+Group=fixerboard
+RuntimeDirectory=fixerboard-embeddings
+RuntimeDirectoryMode=0700
+UMask=0077
+Environment=LD_LIBRARY_PATH=/opt/fixerboard/qwen/lib
+ExecStart=/opt/fixerboard/qwen/runtime/llama-server --offline -m /opt/fixerboard/qwen/model.gguf --alias Qwen/Qwen3-Embedding-4B-Q4_K_M --embeddings --pooling last --embd-normalize 2 --host /run/fixerboard-embeddings/model.sock --no-webui --no-slots --no-cache-prompt --no-warmup --no-repack -ngl 0 -np 1 -c 512 -b 512 -ub 512 -t 2 -tb 2
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

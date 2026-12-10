@@ -1,0 +1,1677 @@
+const markdown = new globalThis.markdownit({ html: false });
+const renderMarkdown = (value) => markdown.render(value ?? "");
+
+const app = document.querySelector("#app"),
+  dialog = document.querySelector("#dialog");
+// Let the indicator paint before counting its minimum time on screen.
+function minimumLoadingTime() {
+  return new Promise((resolve) => {
+    const start = () => setTimeout(resolve, Math.ceil(1000 / 3));
+    if (document.hidden) start();
+    else requestAnimationFrame(() => requestAnimationFrame(start));
+  });
+}
+function loadingIndicator(element) {
+  let minimum, latest;
+  return () => {
+    if (element.hidden || !minimum) minimum = minimumLoadingTime();
+    element.hidden = false;
+    const hide = async () => {
+      await minimum;
+      if (latest === hide) element.hidden = true;
+    };
+    latest = hide;
+    return hide;
+  };
+}
+const pageStatus = document.querySelector(".page-loading");
+const showPageLoading = loadingIndicator(pageStatus);
+const esc = (value) =>
+  String(value ?? "").replace(
+    /[&<>"']/g,
+    (ch) =>
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[
+        ch
+      ],
+  );
+const statusName = {
+  open: "Open",
+  active: "In progress",
+  deferred: "Deferred",
+  done: "Done",
+};
+const levels = ["Unrated", "Low", "Medium", "High"];
+let me,
+  projects = [],
+  iterations = [],
+  current,
+  filter,
+  selection = new Set();
+let activeList, viewRequest;
+let displayedUrl = location.href, displayedState = history.state;
+const authorized = () => me && me.role !== "guest";
+function recordLocation() {
+  displayedUrl = location.href;
+  displayedState = history.state;
+}
+function notice(e) {
+  const msg = document.querySelector("#error");
+  msg.textContent = e.message || String(e);
+  clearTimeout(notice.timeout);
+  notice.timeout = setTimeout(() => (msg.textContent = ""), 8000);
+}
+async function api(path, data, signal) {
+  const r = await fetch(
+    "/api/" + path,
+    data === undefined
+      ? { signal }
+      : {
+          method: "POST",
+          signal,
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(data),
+        },
+  );
+  const result = await r.json();
+  if (!r.ok) throw Object.assign(new Error(result.error), { status: r.status });
+  return result;
+}
+function btn(text, action, primary = false) {
+  return (
+    '<button type="button" data-action="' +
+    esc(action) +
+    '" class="' +
+    (primary ? "primary" : "") +
+    '">' +
+    esc(text) +
+    "</button>"
+  );
+}
+function select(name, label, options, value, empty = false) {
+  return (
+    "<label>" +
+    esc(label) +
+    '<select aria-label="' + esc(label) + '" name="' +
+    esc(name) +
+    '">' +
+    (empty ? '<option value="">All</option>' : "") +
+    options
+      .map(
+        ([k, t]) =>
+          '<option value="' +
+          esc(k) +
+          '" ' +
+          (String(k) === String(value) ? "selected" : "") +
+          ">" +
+          esc(t) +
+          "</option>",
+      )
+      .join("") +
+    "</select></label>"
+  );
+}
+function field(name, label, value = "", extra = "") {
+  return (
+    "<label>" +
+    esc(label) +
+    '<input name="' +
+    name +
+    '" value="' +
+    esc(value) +
+    '" ' +
+    extra +
+    "></label>"
+  );
+}
+function area(name, label, value = "") {
+  return (
+    "<label>" +
+    esc(label) +
+    '<textarea name="' +
+    name +
+    '">' +
+    esc(value) +
+    "</textarea></label>"
+  );
+}
+function checkbox(name, label, on = false) {
+  return (
+    '<label class="check"><input type="checkbox" name="' +
+    name +
+    '" ' +
+    (on ? "checked" : "") +
+    ">" +
+    esc(label) +
+    "</label>"
+  );
+}
+function modal(title, fields, submit, fn) {
+  dialog.innerHTML =
+    "<h2>" +
+    esc(title) +
+    '</h2><form class="form">' +
+    fields +
+    '<div class="row">' +
+    btn("Cancel", "dismiss") +
+    '<button class="primary">' +
+    esc(submit) +
+    '</button></div><p role="alert"></p></form>';
+  dialog.querySelector("form").onsubmit = async (e) => {
+    e.preventDefault();
+    const form = e.currentTarget,
+      button = e.submitter;
+    button.disabled = true;
+    try {
+      await fn(Object.fromEntries(new FormData(form)), form);
+      if (dialog.open && form.isConnected) dialog.close();
+    } catch (err) {
+      form.querySelector('[role="alert"]').textContent = err.message;
+    } finally {
+      button.disabled = false;
+    }
+  };
+  dialog.showModal();
+  return dialog.querySelector("form");
+}
+function projectOptions() {
+  return projects.map((x) => [x.name, x.name]);
+}
+async function issueEditor(initial = {}) {
+  const components = await api("components");
+  const creating = initial.id === undefined;
+  const newChoice = "\nnew";
+  const fields =
+    (creating ? select("project", "Project", projectOptions(), filter?.get("project")) : "") +
+    field("title", "Title", initial.title, "required maxlength=500") +
+    area("description", "Description and evidence", initial.description) +
+    select("component", "Component", [
+      ["", "None"], ...componentOptions(components, initial.component), [newChoice, "New component…"],
+    ], initial.component || "") +
+    '<div hidden data-new-component>' + field("newComponent", "New component name", "", "maxlength=120") + "</div>" +
+    select(
+      "severity",
+      "Severity",
+      levels.map((v, i) => [i, v]),
+      initial.severity || 0,
+    ) +
+    field("version", "Version", initial.version);
+  const form = modal(creating ? "New issue" : "Edit", fields, creating ? "Create" : "Save",
+    async ({ newComponent, ...data }) => {
+      if (data.component === newChoice) data.component = newComponent;
+      if (creating) {
+        const issue = await api("issues", data);
+        await visit(new URL("/issues/" + issue.id, location.origin));
+      } else await mutate("edit", data);
+    });
+  const picker = form.elements.namedItem("component");
+  const custom = form.elements.namedItem("newComponent");
+  picker.onchange = () => {
+    const add = picker.value === newChoice;
+    form.querySelector("[data-new-component]").hidden = !add;
+    custom.required = add;
+    if (add) custom.focus();
+  };
+}
+function remember(key, data) {
+  try {
+    sessionStorage.setItem(key, JSON.stringify(data));
+  } catch {}
+}
+function saved(key, fallback) {
+  try {
+    return JSON.parse(sessionStorage.getItem(key)) ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+function stamp(value) {
+  return new Date(value).toLocaleString("en", {
+    dateStyle: "short",
+    timeStyle: "short",
+  });
+}
+let headerSection;
+function nav(active = "", listTitle = "", total) {
+  const navBar = document.querySelector("#nav");
+  const identity = document.querySelector("#identity");
+  const actions = document.querySelector("#header-actions");
+  if (!me) {
+    headerSection = undefined;
+    navBar.replaceChildren();
+    identity.replaceChildren();
+    actions.replaceChildren();
+    return;
+  }
+
+  const section = JSON.stringify([active, listTitle, me.role, me.name]);
+  if (section === headerSection) {
+    const count = navBar.querySelector(".nav-count");
+    if (count) count.textContent = total;
+    return;
+  }
+  headerSection = section;
+
+  const sections = [["all", "/", "Issues"]];
+  if (authorized()) {
+    sections.push(
+      ["mine", "/?view=mine", "My issues"],
+      ["team", "/?view=team", "Team"],
+    );
+  }
+  if (me.role === "owner") sections.push(["projects", "/?view=projects", "Projects"], ["access", "/access", "Access"]);
+
+  navBar.innerHTML = sections
+    .map(([key, href, label]) => {
+      if (key !== active) return '<a href="' + href + '">' + label + "</a>";
+      const title = listTitle || label;
+      const count =
+        total === undefined
+          ? ""
+          : '<span class="nav-count">' + total + "</span>";
+      return (
+        '<div class="current-section"><h1><a aria-current="page" href="' +
+        href +
+        '">' +
+        esc(title) +
+        "</a></h1>" +
+        count +
+        "</div>"
+      );
+    })
+    .join("");
+  if (active === "iteration") {
+    navBar.insertAdjacentHTML(
+      "beforeend",
+      '<div class="current-section"><h1>' +
+        esc(listTitle) +
+        '</h1><span class="nav-count">' +
+        total +
+        "</span></div>",
+    );
+  }
+
+  actions.innerHTML =
+    authorized() && total !== undefined
+      ? btn("Import GitHub issue", "importGithub") + btn("+ New issue", "new", true)
+      : "";
+  identity.innerHTML =
+    "<span>" + esc(me.name || "Guest") + "</span>" + btn("Sign out", "logout");
+}
+async function passkey(kind, bootstrap = "") {
+  const options = await api("auth/" + kind + "/begin", { bootstrap });
+  const create = kind === "register";
+  const parse = create
+    ? PublicKeyCredential.parseCreationOptionsFromJSON
+    : PublicKeyCredential.parseRequestOptionsFromJSON;
+  if (!parse) throw new Error("Update your browser to use passkeys.");
+  const args = { publicKey: parse.call(PublicKeyCredential, options) };
+  const cred = create
+    ? await navigator.credentials.create(args)
+    : await navigator.credentials.get(args);
+  await api("auth/" + kind + "/finish", cred.toJSON());
+  location.replace("/");
+}
+function login() {
+  me = null;
+  nav();
+  app.innerHTML =
+    '<section class="card login"><h1>Sign in to FixerBoard</h1><p>Use your passkey to open the tracker.</p>' +
+    btn("Sign in with a passkey", "login", true) +
+    '<details class="sorts"><summary>Set up owner access</summary><form class="form" id="setup">' +
+    field(
+      "bootstrap",
+      "Setup code",
+      "",
+      "required type=password autocomplete=off",
+    ) +
+    "<button>Create passkey</button></form></details></section>";
+  document.querySelector("#setup").onsubmit = (e) => {
+    e.preventDefault();
+    passkey("register", new FormData(e.target).get("bootstrap")).catch(notice);
+  };
+}
+async function load() {
+  if (location.pathname === "/share") {
+    const token = location.hash.slice(1);
+    history.replaceState(null, "", "/");
+    if (token) await api("redeem", { token });
+  }
+  try {
+    me = await api("me");
+  } catch (e) {
+    if (e.status === 401) {
+      login();
+      return;
+    }
+    throw e;
+  }
+  selection = new Set(saved(selections(), []));
+  nav();
+  projects = await api("projects");
+  if (authorized()) iterations = await api("iterations");
+  const path = location.pathname;
+
+  if (path === "/access") return access();
+  const view = new URLSearchParams(location.search).get("view");
+  if (view === "team") return team();
+  if (path === "/" && view === "projects") {
+    if (me.role === "owner") return projectList();
+    return location.replace("/");
+  }
+  return visit(new URL(location.href), true);
+}
+const sortFields = {
+  source: "ID",
+  title: "Title",
+  severity: "Severity",
+  component: "Component",
+  version: "Version",
+  status: "Status",
+  project: "Project",
+  updated: "Last updated",
+  assignee: "Assignee",
+};
+function componentOptions(components, current) {
+  const names = current && !components.includes(current) ? [...components, current] : components;
+  return names.map((name) => [name, name]);
+}
+function selections() {
+  return "fb-select-" + (me.name || "guest");
+}
+function selectionReturnList() {
+  return saved(selections() + "-return", { path: "/", query: "" });
+}
+function shouldLeaveSelection(query) {
+  return query.get("view") === "selected" && selection.size === 0;
+}
+function updateListSelection() {
+  const bar = document.querySelector("#bulk");
+  if (!bar) return;
+  const selectedView = filter.get("view") === "selected";
+  bar.disabled = selection.size === 0 && !selectedView;
+  bar.querySelector("#show-selected").textContent = selectedView ? "Back to list" : "Show selected";
+  for (const action of bar.querySelectorAll("[data-action]")) action.disabled = selection.size === 0;
+  bar.querySelector("output").textContent = selection.size;
+  const rows = app.querySelectorAll("input[data-id]");
+  const checked = app.querySelectorAll("input[data-id]:checked").length;
+  const all = app.querySelector("#all");
+  all.checked = rows.length > 0 && checked === rows.length;
+  all.indeterminate = checked > 0 && checked < rows.length;
+}
+function pinColumnHeadings(table, signal) {
+  const head = table.tHead;
+  function positionHead() {
+    const bounds = table.getBoundingClientRect();
+    const height = head.offsetHeight;
+    const offset = Math.max(0, Math.min(-bounds.top, bounds.height - height));
+    head.style.transform = offset ? "translateY(" + offset + "px)" : "";
+    table.style.setProperty("--heading-height", height + "px");
+  }
+  window.addEventListener("scroll", positionHead, { passive: true, signal });
+  window.addEventListener("resize", positionHead, { signal });
+  const observer = new ResizeObserver(positionHead);
+  signal.addEventListener("abort", () => observer.disconnect(), { once: true });
+  observer.observe(app);
+  observer.observe(table);
+  positionHead();
+}
+function watchIndexCoverage(element, signal) {
+  let timer;
+  signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
+  async function refresh() {
+    let delay = 5000;
+    if (!document.hidden) {
+      try {
+        const { indexed, total } = await api("search/coverage", undefined, signal);
+        if (signal.aborted) return;
+        element.hidden = indexed >= total;
+        if (element.hidden) delay = 30000;
+        else element.textContent = `Semantic index: ${indexed} of ${total} fragments ready. Semantic results may be incomplete.`;
+      } catch {
+        if (signal.aborted) return;
+        element.hidden = false;
+        element.textContent = "Semantic index status is unavailable.";
+        delay = 15000;
+      }
+    }
+    if (!signal.aborted) timer = setTimeout(refresh, delay);
+  }
+  void refresh();
+}
+async function fetchList(query, signal) {
+  while (true) {
+    const page = query.get("view") === "selected"
+      ? await api("issues/selected?" + query, { ids: [...selection] }, signal)
+      : await api("issues?" + query, undefined, signal);
+    const last = Math.max(1, Math.ceil(page.total / 50));
+    if (page.page <= last) return page;
+    query.set("page", String(last));
+  }
+}
+async function prepareList(target, state, signal) {
+  let params = new URLSearchParams(state?.issueQuery ?? target.search);
+  const leavingSelection = shouldLeaveSelection(params);
+  if (leavingSelection) {
+    const previous = selectionReturnList();
+    target.pathname = previous.path;
+    target.search = previous.query;
+    params = new URLSearchParams(previous.query);
+  }
+  const iteration = /^\/iterations\/(\d+)$/.exec(target.pathname)?.[1];
+  const mine = params.get("view") === "mine";
+  const key = "fb-list-" + (me.name || me.project);
+  const settings = localStorage.getItem(key);
+  if (!leavingSelection && state?.issueQuery == null && !params.size && !iteration && settings)
+    for (const [k, v] of new URLSearchParams(settings)) params.set(k, v);
+  if (mine) params.set("assignee", me.name);
+  if (iteration) params.set("iteration", iteration);
+  const catalog = await api("components?group=project", undefined, signal);
+  function componentsFor(project) {
+    return [...new Set(catalog.filter((row) => !project || row.project === project).map((row) => row.component))];
+  }
+  const components = componentsFor(params.get("project"));
+  const invalidComponent = params.has("component") && !components.includes(params.get("component"));
+  if (invalidComponent) {
+    params.delete("component");
+    params.delete("page");
+  }
+  if (!me.semanticSearch) params.delete("mode");
+  const initialQuery = params.toString();
+  const result = await fetchList(params, signal);
+  if (invalidComponent || params.toString() !== initialQuery) target.search = params.toString();
+  return { params, key, result, componentsFor, components };
+}
+function list({ params, key, result, componentsFor, components }) {
+  filter = params;
+  let lastPage = Math.max(1, Math.ceil(result.total / 50));
+  function pageButton(label, iconPath) {
+    return `<button type="button" data-page="${label}" aria-label="${label}" title="${label} page">
+      <svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="${iconPath}"/></svg>
+    </button>`;
+  }
+  function pagination(position) {
+    return `<div class="pager" role="navigation" aria-label="Issue pages (${position} list)">
+      ${pageButton("First", "M2 2h2v12H2z M14 2L5 8l9 6z")}
+      ${pageButton("Previous", "M12 2L3 8l9 6z")}
+      <form class="page-jump" aria-label="Go to page">
+        <label for="page-number-${position}">Page</label>
+        <input id="page-number-${position}" name="page" type="text" inputmode="numeric" pattern="[0-9]+"
+          required aria-describedby="page-total-${position}">
+        <span id="page-total-${position}"></span><button type="submit">Go</button>
+      </form>
+      ${pageButton("Next", "M4 2l9 6-9 6z")}
+      ${pageButton("Last", "M2 2l9 6-9 6z M12 2h2v12h-2z")}
+    </div>`;
+  }
+  function updateListNav() {
+    if (params.get("view") === "selected") return nav("all", "Selected issues", result.total);
+    const selectedIteration = iterations.find(
+      (i) => String(i.id) === params.get("iteration"),
+    );
+    const title = selectedIteration
+      ? selectedIteration.name
+      : params.get("view") === "mine"
+        ? "My issues"
+        : me.role === "guest"
+          ? me.project
+          : "Issues";
+    nav(selectedIteration ? "iteration" : params.get("view") === "mine" ? "mine" : "all", title, result.total);
+  }
+  const form =
+    select("project", "Project", projectOptions(), params.get("project"), true) +
+    select("component", "Component", componentOptions(components), params.get("component"), true) +
+    '<label class="search">Search<input name="q" type="search" placeholder="ID, description, or component…" value="' +
+    esc(params.get("q")) +
+    '"></label>' +
+    (me.semanticSearch ? select("mode", "Search mode", [["", "Text"], ["semantic", "Semantic"], ["combined", "Combined"]], params.get("mode")) : "") +
+    select(
+      "status",
+      "Status",
+      Object.entries({ ...statusName, withdrawn: "Withdrawn" }),
+      params.get("status"),
+      true,
+    ) +
+    select(
+      "severity",
+      "Severity",
+      levels.map((v, i) => [i, v]),
+      params.get("severity"),
+      true,
+    );
+  const extra =
+    field("version", "Version", params.get("version")) +
+    (authorized()
+      ? field("assignee", "Assignee", params.get("assignee")) +
+        select(
+          "iteration",
+          "Iteration",
+          iterations.map((i) => [i.id, i.project + " · " + i.name]),
+          params.get("iteration"),
+          true,
+        ) +
+        checkbox("free", "Unassigned only", params.get("free") === "1")
+      : "");
+  const sortOrder = query => (query.get("sort") || "").split(",").filter(Boolean);
+  const sortOpt = Object.entries(sortFields)
+    .filter(([k]) => authorized() || !["updated", "assignee"].includes(k))
+    .flatMap(([k, v]) => [
+      [k, v + " ↑"],
+      ["-" + k, v + " ↓"],
+    ]);
+  function sortHeading(...fields) {
+    const buttons = fields.map(([key, label]) =>
+      '<button type="button" class="column-sort" data-sort="' + key +
+      '" aria-label="Sort by ' + sortFields[key] + '">' + label + '<span aria-hidden="true"></span></button>');
+    return '<th scope="col">' + buttons.join(" · ") + "</th>";
+  }
+  const head =
+    "<tr>" +
+    (authorized()
+      ? '<th><input aria-label="Select this page" id="all" type="checkbox"></th>'
+      : "") +
+    sortHeading(["source", "ID"], ["project", "Project"], ["title", "Issue"]) +
+    sortHeading(["component", "Component"]) +
+    sortHeading(["severity", "Severity"]) +
+    sortHeading(["status", "Status"]) +
+    (authorized() ? sortHeading(["assignee", "Assignee"]) : "") +
+    sortHeading(["version", "Version"]) + "</tr>";
+  updateListNav();
+  app.innerHTML =
+    '<form id="filters" class="panel"><div class="toolbar">' +
+    form +
+    "<button>Search</button>" +
+    '<button type="button" name="resetFilters">Reset</button>' +
+    '</div><details class="sorts"><summary>More filters and sorting</summary><div class="toolbar">' +
+    extra +
+    "<button>Apply</button></div></details></form>" +
+    (me.semanticSearch ? '<div id="index-coverage" role="status" hidden></div>' : "") +
+    '<div class="list-controls">' +
+    (authorized()
+      ? '<fieldset id="bulk" class="actions" aria-label="Selection actions" disabled>' +
+        '<b>Selected: <output>0</output></b>' +
+        '<button type="button" id="show-selected">Show selected</button>' +
+        btn("Set iteration…", "bulkIteration") +
+        (me.role === "owner" ? btn("Assign…", "bulkAssign") : "") +
+        btn("Clear selection", "clear") + "</fieldset>"
+      : "") +
+    pagination("above") +
+    '</div><div class="table-wrap"><table><thead>' +
+    head +
+    "</thead><tbody>" +
+    issueRows(result.rows) +
+    "</tbody></table>" +
+    '<div class="blank" hidden>No issues match these filters.</div>' +
+    "</div>" +
+    pagination("below");
+  const pageForm = document.querySelector("#filters");
+  const projectPicker = pageForm.elements.project;
+  const componentPicker = pageForm.elements.component;
+  projectPicker.onchange = () => {
+    const previous = componentPicker.value;
+    const names = componentsFor(projectPicker.value);
+    componentPicker.replaceChildren(new Option("All", ""), ...names.map((name) => new Option(name, name)));
+    if (names.includes(previous)) componentPicker.value = previous;
+  };
+  function updateHeadings() {
+    const order = sortOrder(params);
+    for (const th of table.tHead.querySelectorAll("th")) {
+      th.removeAttribute("aria-sort");
+      for (const button of th.querySelectorAll("[data-sort]")) {
+        const field = button.dataset.sort;
+        const term = order.find(term => term.replace(/^-/, "") === field);
+        const descending = term?.startsWith("-");
+        button.querySelector("span").textContent = term ? (descending ? " ↓" : " ↑") : "";
+        if (term && term === order[0]) th.setAttribute("aria-sort", descending ? "descending" : "ascending");
+      }
+    }
+  }
+  function syncFilters() {
+    projectPicker.value = params.get("project") || "";
+    projectPicker.onchange();
+    for (const name of ["component", "q", "mode", "version", "status", "severity", "assignee", "iteration"]) {
+      if (pageForm.elements[name]) pageForm.elements[name].value = params.get(name) || "";
+    }
+    if (pageForm.elements.free) pageForm.elements.free.checked = params.get("free") === "1";
+    updateSortInputs();
+  }
+  function updateSortInputs() {
+    const order = sortOrder(params);
+    const count = Math.min(5, Math.max(3, order.length));
+    const apply = pageForm.querySelector(".sorts button");
+    for (let i = 0; i < 5; i++) {
+      const name = "sort" + i;
+      const input = pageForm.elements[name];
+      if (i >= count) input?.closest("label").remove();
+      else if (input) input.value = order[i] || "";
+      else apply.insertAdjacentHTML("beforebegin", select(name, "Sort by " + (i + 1), [["", "—"], ...sortOpt], order[i]));
+    }
+  }
+  updateSortInputs();
+  let formRevision = 0;
+  pageForm.oninput = () => { formRevision++; };
+  const selectionButton = app.querySelector("#show-selected");
+  if (selectionButton) selectionButton.onclick = () => {
+    if (params.get("view") === "selected") {
+      const previous = selectionReturnList();
+      navigateList(new URLSearchParams(previous.query), { path: previous.path });
+    } else {
+      remember(selections() + "-return", { path: location.pathname, query: params.toString() });
+      const query = new URLSearchParams({ view: "selected" });
+      if (params.has("sort")) query.set("sort", params.get("sort"));
+      navigateList(query, { path: "/" });
+    }
+  };
+  pageForm.elements.resetFilters.onclick = () => {
+    const selected = params.get("view") === "selected";
+    navigateList(new URLSearchParams(selected ? "view=selected" : ""), { path: "/", reset: !selected });
+  };
+  for (const button of app.querySelectorAll("th button[data-sort]")) {
+    button.onclick = () => {
+      const query = new URLSearchParams(pending?.query ?? params);
+      const order = sortOrder(query);
+      const field = button.dataset.sort;
+      const next = order.filter((term) => term.replace(/^-/, "") !== field);
+      if (order.includes(field)) next.unshift("-" + field);
+      else if (!order.includes("-" + field)) next.unshift(field);
+      if (next.length) query.set("sort", next.slice(0, 5).join(","));
+      else query.delete("sort");
+      query.delete("page");
+      navigateList(query, { path: pending?.path ?? location.pathname });
+    };
+  }
+  pageForm.onsubmit = (e) => {
+    e.preventDefault();
+    const d = new FormData(pageForm),
+      p = new URLSearchParams();
+    for (const k of [
+      "project",
+      "q",
+      "mode",
+      "component",
+      "version",
+      "status",
+      "severity",
+      "assignee",
+      "iteration",
+    ])
+      if (d.get(k)) p.set(k, d.get(k));
+    if (d.has("free")) p.set("free", "1");
+    const sort = [
+      ...new Set(
+        [...d].filter(([name, value]) => /^sort\d+$/.test(name) && value).map(([, value]) => value),
+      ),
+    ];
+    if (sort.length) p.set("sort", sort.join(","));
+    if (params.get("view") === "selected") p.set("view", "selected");
+    if (params.get("view") === "mine") {
+      p.set("view", "mine");
+      p.set("assignee", me.name);
+    }
+    const scopedIteration = /^\/iterations\/(\d+)$/.exec(location.pathname)?.[1];
+    if (scopedIteration) p.set("iteration", scopedIteration);
+    navigateList(p);
+  };
+  const table = app.querySelector(".table-wrap table");
+  updateHeadings();
+  let pending;
+  let rowEvents = new AbortController();
+  history.replaceState({ ...history.state, issueQuery: params.toString() }, "", location.href);
+  recordLocation();
+  function updatePagers() {
+    const targets = {
+      First: 1, Previous: Math.max(1, result.page - 1),
+      Next: Math.min(lastPage, result.page + 1), Last: lastPage,
+    };
+    for (const button of app.querySelectorAll(".pager [data-page]")) {
+      const target = targets[button.dataset.page];
+      button.disabled = target === result.page;
+      button.onclick = () => goToPage(target, button);
+    }
+    for (const form of app.querySelectorAll(".page-jump")) {
+      const input = form.elements.page;
+      input.value = result.page;
+      input.setCustomValidity("");
+      input.oninput = () => input.setCustomValidity("");
+      form.querySelector("span").textContent = "of " + lastPage;
+      form.onsubmit = (event) => {
+        event.preventDefault();
+        const page = Number(input.value);
+        if (page < 1 || page > lastPage) {
+          input.setCustomValidity("Enter a page from 1 to " + lastPage + ".");
+          input.reportValidity();
+          return;
+        }
+        goToPage(page, form);
+      };
+    }
+    app.querySelector(".table-wrap .blank").hidden = result.rows.length > 0;
+  }
+  function goToPage(number, control) {
+    if (number === result.page) {
+      pending?.controller.abort();
+      return;
+    }
+    const query = new URLSearchParams(params);
+    query.set("page", String(number));
+    navigateList(query, { control });
+  }
+  async function navigateList(query, { path = location.pathname, control, fromHistory = false, reset = false } = {}) {
+    const leavingSelection = shouldLeaveSelection(query);
+    if (leavingSelection) {
+      const previous = selectionReturnList();
+      query = new URLSearchParams(previous.query);
+      path = previous.path;
+      control = null;
+    }
+    viewRequest?.abort();
+    pending?.controller.abort();
+    const controller = new AbortController();
+    const submittedRevision = formRevision;
+    pending = { controller, query, path };
+    if (pageStatus.hidden) pageStatus.textContent = "Loading issues…";
+    const hideLoading = showPageLoading();
+    table.setAttribute("aria-busy", "true");
+    try {
+      const requested = query.toString();
+      const next = await fetchList(query, controller.signal);
+      if (controller.signal.aborted) return;
+      const applied = query.toString();
+      const href = path + (applied ? "?" + applied : "");
+      const state = { issueQuery: applied };
+      if (leavingSelection) {
+        history.replaceState(state, "", href);
+      } else if (fromHistory) {
+        if (applied !== requested) history.replaceState(state, "", href);
+      } else if (href !== location.pathname + location.search || applied !== params.toString()) {
+        history.pushState(state, "", href);
+      } else {
+        history.replaceState(state, "", href);
+      }
+      recordLocation();
+      params = query;
+      filter = params;
+      result = next;
+      lastPage = Math.max(1, Math.ceil(next.total / 50));
+      if (!control) {
+        if (formRevision === submittedRevision) syncFilters();
+        updateHeadings();
+        updateListNav();
+        if (reset) localStorage.removeItem(key);
+        else if (path === "/" && !params.has("view")) {
+          const settings = new URLSearchParams(params);
+          settings.delete("page");
+          localStorage.setItem(key, settings.toString());
+        }
+      }
+      rowEvents.abort();
+      rowEvents = new AbortController();
+      table.tBodies[0].innerHTML = issueRows(result.rows);
+      document.querySelector("#nav .nav-count").textContent = result.total;
+      document.body.style.minHeight = "";
+      window.removeEventListener("scroll", releaseScrollRoom);
+      bindIssueRows(rowEvents.signal);
+      updatePagers();
+      updateListSelection();
+      if (control && !control.closest(".list-controls")) {
+        const upperPager = app.querySelector(".list-controls .pager");
+        const actionsBottom = app.querySelector("#bulk")?.getBoundingClientRect().bottom;
+        // When the controls wrap, the gap above the pager starts below the selection actions.
+        const gapStart = actionsBottom !== undefined && actionsBottom <= upperPager.getBoundingClientRect().top
+          ? actionsBottom : pageForm.getBoundingClientRect().bottom;
+        scrollListTo(scrollY + gapStart);
+      } else if (control && table.getBoundingClientRect().top < 0) {
+        table.scrollIntoView({ block: "start" });
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        if (location.href !== displayedUrl) history.replaceState(displayedState, "", displayedUrl);
+        updatePagers();
+        notice(error);
+      }
+    } finally {
+      if (pending?.controller === controller) {
+        pending = null;
+        hideLoading();
+        table.removeAttribute("aria-busy");
+      }
+    }
+  }
+  const lifetime = new AbortController();
+  const coverage = app.querySelector("#index-coverage");
+  if (coverage) watchIndexCoverage(coverage, lifetime.signal);
+  activeList = {
+    selectionChanged() {
+      const query = pending?.query ?? params;
+      if (query.get("view") === "selected")
+        navigateList(new URLSearchParams(query), { path: pending?.path ?? location.pathname });
+    },
+    cancel: () => pending?.controller.abort(),
+    restore: () => navigateList(new URLSearchParams(history.state?.issueQuery ?? location.search), { fromHistory: true }),
+    dispose() {
+      lifetime.abort();
+      rowEvents.abort();
+      document.body.style.minHeight = "";
+      window.removeEventListener("scroll", releaseScrollRoom);
+    },
+  };
+  updatePagers();
+  const all = app.querySelector("#all");
+  if (all)
+    all.onchange = () => {
+      for (const c of app.querySelectorAll("input[data-id]")) {
+        c.checked = all.checked;
+        if (c.checked) selection.add(c.dataset.id);
+        else selection.delete(c.dataset.id);
+      }
+      saveListSelection();
+    };
+  bindIssueRows(rowEvents.signal);
+  updateListSelection();
+  pinColumnHeadings(table, lifetime.signal);
+  if (!restoreListPosition()) window.scrollTo(0, 0);
+}
+function issueRows(rows) {
+  return rows
+    .map(
+      (r) =>
+        "<tr>" +
+        (authorized()
+          ? '<td><input type="checkbox" data-id="' +
+            r.id +
+            '" aria-label="Select ' +
+            esc(r.source_id) +
+            '" ' +
+            (selection.has(String(r.id)) ? "checked" : "") +
+            "></td>"
+          : "") +
+        '<td class="finding"><div class="key">' +
+        esc(r.source_id) +
+        " · " +
+        esc(r.project) +
+        '</div><a href="/issues/' +
+        r.id +
+        '">' +
+        esc(r.title) +
+        '</a><details data-issue="' +
+        r.id +
+        '"><summary>Description and evidence</summary><div class="issue-description">' +
+        '<div class="description-status loading-indicator" role="status" hidden>Loading description…</div><div class="prose"></div>' +
+        '<button type="button" class="close-description">Close description</button></div></details></td><td>' +
+        esc(r.component || "—") +
+        "</td><td>" +
+        esc(levels[r.severity]) +
+        '</td><td><span class="badge ' +
+        esc(r.status) +
+        '">' +
+        esc(r.withdrawn ? "Withdrawn" : statusName[r.status]) +
+        "</span></td>" +
+        (authorized()
+          ? "<td>" +
+            esc(r.assignee || "—") +
+            (r.next_step
+              ? '<div class="list-note">' + esc(r.next_step) + "</div>"
+              : "") +
+            "</td>"
+          : "") +
+        "<td>" +
+        esc(r.version || "—") +
+        "</td></tr>",
+    )
+    .join("");
+}
+function saveListSelection() {
+  remember(selections(), [...selection]);
+  updateListSelection();
+  activeList?.selectionChanged();
+}
+function bindIssueRows(signal) {
+  app.querySelectorAll("input[data-id]").forEach(
+    (c) =>
+      (c.onchange = () => {
+        if (c.checked) selection.add(c.dataset.id);
+        else selection.delete(c.dataset.id);
+        saveListSelection();
+      }),
+  );
+  for (const el of app.querySelectorAll("details[data-issue]")) {
+    const description = el.querySelector(".issue-description");
+    const summary = el.querySelector("summary");
+    const prose = el.querySelector(".prose");
+    const status = el.querySelector(".loading-indicator");
+    const showLoading = loadingIndicator(status);
+    const issueRow = el.closest("tr");
+    let previewRow;
+    let descriptionRequest, hideDescriptionLoading;
+    description.id = "description-" + el.dataset.issue;
+    summary.setAttribute("aria-controls", description.id);
+    function placeDescription() {
+      if (el.open) {
+        if (previewRow) return;
+        previewRow = document.createElement("tr");
+        previewRow.className = "issue-preview";
+        const cell = previewRow.insertCell();
+        cell.colSpan = issueRow.cells.length;
+        cell.append(description);
+        issueRow.after(previewRow);
+      } else if (previewRow) {
+        el.append(description);
+        previewRow.remove();
+        previewRow = null;
+      }
+    }
+    function focusAfterActivation(event) {
+      const target = event.pointerType || event.detail > 0 ? issueRow.querySelector(".finding > a") : summary;
+      target.focus({ preventScroll: true });
+    }
+    function collapse() {
+      status.hidden = true;
+      el.open = false;
+      placeDescription();
+    }
+    function closeDescription(event) {
+      const start = issueRow.getBoundingClientRect().top;
+      const headerHeight = issueRow.closest("table").tHead.offsetHeight;
+      const issueBottom = issueRow.getBoundingClientRect().bottom;
+      const above = issueBottom <= headerHeight;
+      const nextRow = (previewRow || issueRow).nextElementSibling;
+      markLastViewed(issueRow);
+      focusAfterActivation(event);
+      if (above && nextRow) {
+        collapseAboveNextRow(description, nextRow, collapse, signal);
+        return;
+      }
+      const keepAt = above ? headerHeight : start;
+      collapse();
+      scrollListTo(Math.max(0, scrollY + issueRow.getBoundingClientRect().top - keepAt));
+    }
+    description.querySelector(".close-description").onclick = closeDescription;
+    summary.onclick = (event) => {
+      if (el.open) {
+        event.preventDefault();
+        closeDescription(event);
+      } else {
+        focusAfterActivation(event);
+      }
+    };
+    el.ontoggle = async () => {
+      placeDescription();
+      if (!el.open) {
+        status.hidden = true;
+        return;
+      }
+      markLastViewed(issueRow);
+      if (!el.dataset.loaded) {
+        hideDescriptionLoading = showLoading();
+        if (descriptionRequest) return;
+        try {
+          descriptionRequest = api("issues/" + el.dataset.issue, undefined, signal);
+          const r = await descriptionRequest;
+          if (signal.aborted) return;
+          prose.innerHTML = renderMarkdown(r.issue.description);
+          el.dataset.loaded = "1";
+        } catch (e) {
+          if (!signal.aborted) notice(e);
+        } finally {
+          descriptionRequest = null;
+          hideDescriptionLoading();
+        }
+      }
+    };
+  }
+}
+function collapseAboveNextRow(description, nextRow, collapse, signal) {
+  const nextTop = nextRow.getBoundingClientRect().top;
+  function anchorNextRow() {
+    // The browser clamps at the start of the document when there are too few preceding rows.
+    window.scrollBy({ top: nextRow.getBoundingClientRect().top - nextTop, behavior: "instant" });
+  }
+  if (matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    collapse();
+    anchorNextRow();
+    return;
+  }
+  const bounds = description.getBoundingClientRect();
+  // Only animate the portion below the top edge. Keep the visible end of long evidence in place.
+  const height = Math.max(0, Math.min(bounds.height, bounds.bottom));
+  const style = getComputedStyle(description);
+  const paddingStart = parseFloat(style.paddingBlockStart);
+  const paddingEnd = parseFloat(style.paddingBlockEnd);
+  function setHeight(pixels) {
+    description.style.height = pixels + "px";
+    description.style.paddingBlockStart = Math.min(paddingStart, pixels / 2) + "px";
+    description.style.paddingBlockEnd = Math.min(paddingEnd, pixels / 2) + "px";
+  }
+  description.style.overflow = "clip";
+  description.style.alignContent = "unsafe end";
+  setHeight(height);
+  anchorNextRow();
+  const started = performance.now();
+  const inputs = new AbortController();
+  let frame;
+  function finish() {
+    cancelAnimationFrame(frame);
+    inputs.abort();
+    signal.removeEventListener("abort", finish);
+    collapse();
+    description.style.removeProperty("height");
+    description.style.removeProperty("padding-block-start");
+    description.style.removeProperty("padding-block-end");
+    description.style.removeProperty("overflow");
+    description.style.removeProperty("align-content");
+    if (nextRow.isConnected && !signal.aborted) anchorNextRow();
+  }
+  function step(now) {
+    const remaining = Math.max(0, 1 - (now - started) / 330);
+    if (!remaining) return finish();
+    setHeight(height * remaining * remaining);
+    anchorNextRow();
+    frame = requestAnimationFrame(step);
+  }
+  for (const type of ["wheel", "touchstart", "pointerdown", "keydown", "resize"]) {
+    window.addEventListener(type, finish, { capture: true, passive: true, signal: inputs.signal });
+  }
+  signal.addEventListener("abort", finish, { once: true });
+  frame = requestAnimationFrame(step);
+}
+function scrollListTo(target) {
+  // Short result pages and collapsed descriptions may leave too little content below the target.
+  if (target + innerHeight > document.documentElement.scrollHeight) {
+    document.body.style.minHeight = Math.ceil(target + innerHeight) + "px";
+    window.addEventListener("scroll", releaseScrollRoom, { passive: true });
+  }
+  window.scrollTo({ top: target, behavior: "instant" });
+}
+function releaseScrollRoom() {
+  if (app.getBoundingClientRect().bottom >= innerHeight) {
+    document.body.style.minHeight = "";
+    window.removeEventListener("scroll", releaseScrollRoom);
+  }
+}
+function markLastViewed(row) {
+  const previous = app.querySelector(".last-viewed");
+  if (previous === row) return;
+  if (previous) {
+    previous.classList.remove("last-viewed");
+    previous.removeAttribute("aria-current");
+  }
+  if (row) {
+    row.classList.add("last-viewed");
+    row.setAttribute("aria-current", "true");
+  }
+}
+function restoreListPosition() {
+  const entry = history.state?.issuePosition ?? saved("fb-scroll", null);
+  if (entry?.url !== location.href) return;
+  remember("fb-scroll", null);
+  const links = app.querySelectorAll(".finding > a");
+  const link = Array.from(links).find((item) => item.pathname === entry.issuePath);
+  markLastViewed(link?.closest("tr"));
+  requestAnimationFrame(() => {
+    if (!app.querySelector("#filters") || entry.url !== location.href) return;
+    if (link && Number.isFinite(entry.linkTop)) {
+      link.closest(".table-wrap").scrollLeft = entry.tableLeft;
+      scrollListTo(scrollY + link.getBoundingClientRect().top - entry.linkTop);
+    } else window.scrollTo(0, entry.y);
+    if (link) {
+      link.focus({ preventScroll: true });
+      link.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+  });
+  return true;
+}
+window.addEventListener("pageshow", (event) => {
+  if (event.persisted && app.querySelector("#filters")) restoreListPosition();
+});
+function isListUrl(target) {
+  return target.origin === location.origin && (target.pathname === "/" || /^\/iterations\/\d+$/.test(target.pathname))
+    && !["team", "projects"].includes(target.searchParams.get("view"));
+}
+async function visit(target, fromHistory = false) {
+  viewRequest?.abort();
+  activeList?.cancel();
+  const request = new AbortController();
+  viewRequest = request;
+  const issue = /^\/issues\/(\d+)$/.exec(target.pathname);
+  const origin = displayedState?.issueOrigin;
+  const returning = !issue && origin?.url === target.href;
+  const state = fromHistory ? history.state : returning ? { issuePosition: origin, issueQuery: origin.query } : null;
+  if (pageStatus.hidden) pageStatus.textContent = issue ? "Loading issue…" : "Loading issues…";
+  const hideLoading = showPageLoading();
+  try {
+    const data = issue ? await api("issues/" + issue[1], undefined, request.signal)
+      : await prepareList(target, state, request.signal);
+    if (request.signal.aborted) return;
+    let nextState = state;
+    if (!fromHistory && activeList && issue) {
+      const link = app.querySelector('.finding > a[href="' + target.pathname + '"]');
+      const position = {
+        url: displayedUrl, issuePath: target.pathname, query: displayedState.issueQuery, y: scrollY,
+        linkTop: link?.getBoundingClientRect().top, tableLeft: link?.closest(".table-wrap").scrollLeft,
+      };
+      history.replaceState({ ...displayedState, issuePosition: position }, "", displayedUrl);
+      remember("fb-scroll", position);
+      nextState = { issueOrigin: position };
+    }
+    if (!fromHistory) history.pushState(nextState, "", target);
+    else if (target.href !== location.href) history.replaceState(nextState, "", target);
+    recordLocation();
+    activeList?.dispose();
+    activeList = null;
+    if (issue) {
+      renderIssue(data);
+      window.scrollTo(0, 0);
+      app.querySelector(".titlebar h1").focus({ preventScroll: true });
+    } else {
+      current = null;
+      list(data);
+    }
+  } catch (error) {
+    if (request.signal.aborted) return;
+    if (fromHistory && displayedUrl !== location.href) history.replaceState(displayedState, "", displayedUrl);
+    if (!current && !activeList) throw error;
+    notice(error);
+  } finally {
+    if (viewRequest === request) viewRequest = null;
+    hideLoading();
+  }
+}
+window.addEventListener("pagehide", () => {
+  viewRequest?.abort();
+  activeList?.cancel();
+});
+window.addEventListener("popstate", () => {
+  if (!me) return;
+  const target = new URL(location.href);
+  if (activeList && isListUrl(target)) activeList.restore();
+  else if (isListUrl(target) || /^\/issues\/\d+$/.test(target.pathname)) visit(target, true).catch(notice);
+});
+document.addEventListener("click", event => {
+  if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+  const link = event.target.closest(".finding > a, #app > .subnav > a, #nav a, a.brand");
+  if (!link || link.target || link.hasAttribute("download")) return;
+  const target = new URL(link.href);
+  const openIssue = activeList && link.matches(".finding > a") && /^\/issues\/\d+$/.test(target.pathname);
+  if (target.origin !== location.origin || !(openIssue || (current && isListUrl(target)))) return;
+  event.preventDefault();
+  visit(target).catch(notice);
+});
+function backList() {
+  const entry = history.state?.issueOrigin ?? saved("fb-scroll", null);
+  const href = entry?.url?.startsWith(location.origin + "/") &&
+    (!entry.issuePath || entry.issuePath === location.pathname) ? entry.url : "/";
+  return '<div class="subnav"><a href="' + esc(href) + '">← Back to issues</a></div>';
+}
+async function refreshIssue(id) {
+  const data = await api("issues/" + id);
+  if (current?.issue.id === id) renderIssue(data);
+}
+function renderIssue(data) {
+  current = data;
+  const { issue: r, history: events, snapshots } = current;
+  const internal = authorized();
+  const buttons = internal
+    ? '<div class="actions">' +
+      (!r.withdrawn &&
+      r.status !== "done" &&
+      (!r.assignee || (r.assignee === me.name && r.status === "deferred"))
+        ? btn("Claim issue", "claim", true)
+        : "") +
+      (r.status === "active" && r.assignee ? btn("Defer", "defer") : "") +
+      (r.assignee && r.status !== "done" ? btn("Release", "release") : "") +
+      (!r.withdrawn
+        ? btn(
+            r.status === "done" ? "Reopen" : "Complete",
+            r.status === "done" ? "reopen" : "done",
+          )
+        : "") +
+      btn("Edit", "edit") +
+      "</div>"
+    : "";
+  const kv = (k, v) => "<dt>" + k + "</dt><dd>" + esc(v || "—") + "</dd>";
+  app.innerHTML =
+    backList() +
+    '<div class="titlebar"><div><p class="key">' +
+    esc(r.project) +
+    " / " +
+    esc(r.source_id) +
+    '</p><h1 tabindex="-1">' +
+    esc(r.title) +
+    '</h1></div></div><div class="detail"><div><section class="card"><h3>Description</h3><div class="prose">' +
+    renderMarkdown(r.description) +
+    "</div>" +
+    buttons +
+    "</section>" +
+    '<h2>History and discussion</h2><section class="card">' +
+    (internal
+      ? btn("Comment", "comment", true) +
+        " " +
+        btn("Attach file", "file")
+      : "") +
+    (events.length
+      ? events
+          .map(
+            (e) =>
+              '<article class="history"><b>' +
+              esc(e.actor) +
+              "</b> <time>" +
+              esc(stamp(e.created_at)) +
+              "</time> " +
+              (internal
+                ? '<span class="badge">' +
+                  (e.guest_visible ? "Visible to guests" : "Team") +
+                  "</span>"
+                : "") +
+              (e.kind === "edited"
+                ? '<details><summary>Description edited · previous version</summary><div class="prose">' +
+                  renderMarkdown(JSON.parse(e.body).previous.description) +
+                  "</div></details>"
+                : e.kind === "file"
+                  ? '<p><a href="/api/files/' +
+                    e.id +
+                    '">' +
+                    esc(e.filename) +
+                    "</a></p>"
+                  : e.kind === "comment"
+                    ? '<div class="prose">' + renderMarkdown(e.body) + "</div>"
+                    : '<div class="event-text">' + esc(e.body) + "</div>") +
+              "</article>",
+          )
+          .join("")
+      : '<p class="meta">No activity yet.</p>') +
+    "</section>" +
+    '<h2>GitHub</h2><section class="card">' +
+    (internal ? btn("Link GitHub issue", "github") : "") +
+    snapshots
+      .map(
+        (s) =>
+          '<article class="history"><a href="' +
+          esc(s.url) +
+          '" rel="noreferrer">' +
+          esc(s.payload.title) +
+          '</a> <span class="badge">' +
+          esc(s.payload.state) +
+          '</span><p class="meta">' +
+          (s.publicly_readable
+            ? "Public when saved"
+            : s.payload.state === "link"
+              ? "Saved link"
+              : "Internal copy") +
+          " · " +
+          esc(stamp(s.fetched_at)) +
+          "</p><details><summary>Description and discussion (" +
+          s.payload.comments.length +
+          ')</summary><div class="prose">' +
+          renderMarkdown(s.payload.body) +
+          "</div>" +
+          s.payload.comments
+            .map(
+              (c) =>
+                '<div class="history"><b>' +
+                esc(c.actor) +
+                '</b><div class="prose">' +
+                renderMarkdown(c.body) +
+                "</div></div>",
+            )
+            .join("") +
+          "</details>" +
+          (internal ? btn("Refresh copy", "refresh:" + s.id) : "") +
+          (me.role === "owner" && s.publicly_readable
+            ? btn(
+                s.guest_visible
+                  ? "Hide copy from guests"
+                  : "Share copy with guests",
+                "snap:" + s.id,
+              )
+            : "") +
+          "</article>",
+      )
+      .join("") +
+    "</section></div>" +
+    '<aside class="card"><dl class="kv">' +
+    kv("Status", r.withdrawn ? "Withdrawn" : statusName[r.status]) +
+    kv("Severity", levels[r.severity]) +
+    kv("Component", r.component) +
+    kv("Version", r.version) +
+    (internal
+      ? kv("Assignee", r.assignee) + kv("Next step", r.next_step)
+      : "") +
+    "</dl>" +
+    (internal && r.iteration_id
+      ? '<p><a href="/iterations/' +
+        r.iteration_id +
+        '">' +
+        esc(
+          iterations.find((i) => String(i.id) === String(r.iteration_id))
+            ?.name || "Iteration",
+        ) +
+        "</a></p>"
+      : "") +
+    (me.role === "owner"
+      ? "<h2>Guest access</h2><p>" +
+        (r.guest_visible
+          ? "Anyone with a project share link can view this issue."
+          : "Only the team can view this issue.") +
+        "</p>" +
+        btn(r.guest_visible ? "Hide from guests" : "Share with guests", "visibility")
+      : "") +
+    "</aside></div>";
+}
+async function team() {
+  const people = await api("people");
+  nav("team");
+  app.innerHTML =
+    '<div class="card">' +
+    (people.length
+      ? people
+          .map(
+            (p) =>
+              '<div class="link-row"><a href="/?assignee=' +
+              encodeURIComponent(p.assignee) +
+              "&status=" +
+              p.status +
+              '">' +
+              esc(p.assignee) +
+              "</a><span>" +
+              esc(statusName[p.status]) +
+              " · " +
+              p.count +
+              "</span></div>",
+          )
+          .join("")
+      : "No one has claimed an issue yet.") +
+    '</div><h2>Iterations</h2><div class="card">' +
+    btn("Create iteration", "iteration") +
+    iterations
+      .map(
+        (i) =>
+          '<div class="link-row"><a href="/iterations/' +
+          i.id +
+          '">' +
+          esc(i.name) +
+          "</a>" +
+          esc(i.project) +
+          "</div>",
+      )
+      .join("") +
+    "</div>";
+}
+async function access() {
+  const [shares, devices] = await Promise.all([api("shares"), api("devices")]);
+  nav("access");
+  app.innerHTML =
+    '<h2>Project share links</h2><section class="card">' +
+    btn("Create link", "share", true) +
+    shares
+      .map(
+        (s) =>
+          '<div class="link-row"><span>' +
+          esc(s.project) +
+          " · " +
+          esc(s.label) +
+          "</span>" +
+          btn("Revoke", "revokeShare:" + s.id) +
+          "</div>",
+      )
+      .join("") +
+    '</section><h2>My devices</h2><section class="card">' +
+    btn("Add passkey", "addKey") +
+    devices
+      .map(
+        (d) =>
+          '<div class="link-row"><span>' +
+          esc(d.label) +
+          (d.current ? " · this device" : "") +
+          "<br><time>" +
+          esc(stamp(d.created_at)) +
+          "</time></span>" +
+          btn("End session", "revokeDevice:" + d.id) +
+          "</div>",
+      )
+      .join("") +
+    "</section>";
+}
+function projectList() {
+  nav("projects");
+  const rows = projects.map(p =>
+    "<tr><td>" + esc(p.name) + "</td><td>" + esc(p.prefixes?.join(", ") || "—") + "</td></tr>",
+  ).join("");
+  app.innerHTML =
+    '<div class="actions">' +
+    btn("Add project", "project") +
+    (projects.length ? btn("Add report prefix", "projectPrefix") : "") +
+    '</div><div class="table-wrap"><table aria-label="Projects"><thead><tr>' +
+    '<th scope="col">Project</th><th scope="col">Report prefixes</th></tr></thead><tbody>' +
+    (rows || '<tr><td colspan="2">No projects yet.</td></tr>') +
+    "</tbody></table></div>";
+}
+async function mutate(action, params = {}) {
+  const id = current.issue.id;
+  await api("issues/" + id, {
+    action,
+    ...params,
+    revision: current.issue.revision,
+  });
+  await refreshIssue(id);
+}
+async function route(action) {
+  const [key, arg] = action.split(":");
+  if (key === "dismiss") {
+    dialog.close();
+    return;
+  }
+  if (key === "login" || key === "addKey")
+    return passkey(key === "login" ? "login" : "register");
+  if (key === "logout") {
+    await api("auth/logout", {});
+    sessionStorage.clear();
+    location.assign("/");
+    return;
+  }
+  if (key === "clear") {
+    selection.clear();
+    for (const row of app.querySelectorAll("input[data-id]:checked")) row.checked = false;
+    saveListSelection();
+    return;
+  }
+  if (key === "new") return issueEditor();
+  if (key === "edit") return issueEditor(current.issue);
+  if (key === "comment")
+    return modal(
+      "Comment",
+      area("body", "Text") +
+        checkbox("visible", "Visible to guests when the issue is shared"),
+      "Add",
+      (d) => mutate("comment", { body: d.body, visible: !!d.visible }),
+    );
+  if (key === "file")
+    return modal(
+      "Attach file",
+      field("file", "File (up to 5 MiB)", "", "type=file required") +
+        checkbox("visible", "Visible to guests when the issue is shared"),
+      "Save",
+      async (d) => {
+        if (d.file.size > 5 * 1024 * 1024 || !d.file.size)
+          throw new Error("Choose a nonempty file up to 5 MiB");
+        const encoded = await new Promise((resolve, reject) => {
+          const f = new FileReader();
+          f.onload = () => resolve(f.result.split(",")[1]);
+          f.onerror = reject;
+          f.readAsDataURL(d.file);
+        });
+        await mutate("attachment", {
+          filename: d.file.name,
+          content: encoded,
+          visible: !!d.visible,
+        });
+      },
+    );
+  if (key === "github" || key === "importGithub") {
+    const issue = key === "github" ? current.issue : null;
+    return modal(
+      "Import GitHub issue",
+      (issue
+        ? ""
+        : select(
+            "project",
+            "Project",
+            projectOptions(),
+            filter?.get("project"),
+          )) +
+        field("url", "Issue URL", "", "type=url required") +
+        select(
+          "mode",
+          "Import as",
+          [
+            ["copy", "Copy with discussion"],
+            ["link", "Link only"],
+          ],
+          "copy",
+        ),
+      "Save",
+      async (d) => {
+        const r = await api("github", {
+          project: issue?.project || d.project,
+          issue: issue?.id,
+          url: d.url,
+          mode: d.mode,
+        });
+        if (issue && current?.issue.id === issue.id) await refreshIssue(issue.id);
+        else if (!issue) await visit(new URL("/issues/" + r.id, location.origin));
+      },
+    );
+  }
+  if (key === "refresh") {
+    const s = current.snapshots.find((s) => s.id == arg);
+    await api("github", {
+      project: current.issue.project,
+      issue: current.issue.id,
+      url: s.url,
+      refresh: true,
+    });
+    if (current?.snapshots.includes(s)) await refreshIssue(current.issue.id);
+    return;
+  }
+  if (key === "snap") {
+    const s = current.snapshots.find((s) => s.id == arg);
+    return mutate("snapshotVisibility", {
+      snapshot: s.id,
+      visible: !s.guest_visible,
+    });
+  }
+  if (key === "visibility")
+    return mutate(key, { visible: !current.issue.guest_visible });
+  if (["claim", "reopen", "done"].includes(key)) return mutate(key);
+  if (["defer", "release"].includes(key))
+    return modal(
+      key === "defer" ? "Defer issue" : "Release issue",
+      area("note", "Progress and next step", current.issue.next_step),
+      "Save",
+      (d) => mutate(key, d),
+    );
+  if (key === "bulkIteration" || key === "bulkAssign") {
+    const assign = key === "bulkAssign";
+    return modal(
+      assign
+        ? "Assign selected issues"
+        : "Set iteration for selected issues",
+      assign
+        ? field("assignee", "Assignee", "", "required")
+        : select(
+            "iteration",
+            "Iteration",
+            [
+              ["", "Remove from iteration"],
+              ...iterations.map((i) => [i.id, i.project + " · " + i.name]),
+            ],
+            null,
+          ) +
+            field("newName", "Or create an iteration") +
+            select(
+              "project",
+              "Project for new iteration",
+              projectOptions(),
+              filter.get("project"),
+            ),
+      "Apply",
+      async (d) => {
+        const id = d.newName
+          ? (await api("iterations", { project: d.project, name: d.newName }))
+              .id
+          : d.iteration || null;
+        await api(
+          "batch",
+          assign
+            ? { ids: [...selection], action: "assign", assignee: d.assignee }
+            : { ids: [...selection], action: "iteration", iteration: id },
+        );
+        remember(selections(), []);
+        location.reload();
+      },
+    );
+  }
+  if (key === "iteration")
+    return modal(
+      "Create iteration",
+      select("project", "Project", projectOptions()) +
+        field("name", "Name", "", "required"),
+      "Create",
+      async (d) => {
+        const i = await api("iterations", d);
+        location.assign("/iterations/" + i.id);
+      },
+    );
+  if (key === "share")
+    return modal(
+      "New read-only link",
+      select("project", "Project", projectOptions()) +
+        field("label", "Recipient", "", "required"),
+      "Create",
+      async (d) => {
+        const s = await api("shares", d);
+        dialog.close();
+        await access();
+        dialog.innerHTML =
+          "<h2>Guest link</h2><p>Copy this link now.</p>" +
+          field("url", "URL", s.url, "readonly") +
+          "<p>" +
+          btn("Done", "dismiss") +
+          "</p>";
+        dialog.showModal();
+        dialog.querySelector("input").select();
+      },
+    );
+  if (key === "project" || key === "projectPrefix") {
+    const existing = key === "projectPrefix";
+    return modal(
+      existing ? "Add report prefix" : "New project",
+      (existing ? select("name", "Project", projectOptions()) : field("name", "Name", "", "required")) +
+        field("prefix", existing ? "Report prefix" : "Report prefix (optional)", "", existing ? "required" : ""),
+      existing ? "Add" : "Create",
+      async (d) => {
+        await api("projects", d);
+        location.reload();
+      },
+    );
+  }
+  if (key === "revokeShare" || key === "revokeDevice") {
+    await api(key === "revokeShare" ? "shares" : "devices", { revoke: arg });
+    location.reload();
+  }
+}
+document.addEventListener("click", async (e) => {
+  const target = e.target.closest("button[data-action]");
+  if (!target) return;
+  target.disabled = true;
+  try {
+    await route(target.dataset.action);
+  } catch (err) {
+    notice(err);
+  } finally {
+    target.disabled = false;
+  }
+});
+const hideInitialLoading = showPageLoading();
+load().catch((e) => {
+  app.textContent = e.message;
+  notice(e);
+}).finally(hideInitialLoading);

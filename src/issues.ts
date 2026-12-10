@@ -1,0 +1,436 @@
+import type { Database, Params, Query, Row } from "./db.ts";
+import { check, integer, RequestError, str, type Member, type Viewer } from "./input.ts";
+
+import { model, rankedSearch, vector } from "./search.ts";
+
+const summary =
+  "id, project, source_id, title, withdrawn, status, component, severity, version";
+const internal =
+  ", revision, assignee, next_step, iteration_id, guest_visible, updated_at";
+export async function event(
+  q: Query,
+  id: number,
+  actor: string,
+  kind: string,
+  body: string,
+  visible = false,
+) {
+  const [row] = await q.rows(
+    "INSERT INTO tracker_events(issue_id,actor,kind,body,guest_visible) VALUES($1,$2,$3,$4,$5) RETURNING id",
+    [id, actor, kind, body, visible],
+  );
+  await q.rows(
+    "UPDATE tracker_issues SET updated_at=now(), revision=revision+1 WHERE id=$1",
+    [id],
+  );
+  return row.id;
+}
+export async function listComponents(q: Query, v: Viewer, byProject: boolean) {
+  const guest = v.role === "guest";
+  const columns = byProject ? "component, project" : "component";
+  const rows = await q.rows(
+    "SELECT DISTINCT " + columns + " FROM tracker_issues WHERE component <> ''" +
+      (guest ? " AND project=$1 AND guest_visible" : "") + " ORDER BY " + columns,
+    guest ? [v.project] : [],
+  );
+  return byProject ? rows : rows.map((row) => row.component);
+}
+
+export async function listIssues(q: Query, v: Viewer, input: URLSearchParams, ids?: number[], encodeQuery?: (term: string) => Promise<number[]>) {
+  const args: Params = [],
+    where: string[] = [];
+  function bind(value: Params[number]) {
+    args.push(value);
+    return "$" + args.length;
+  }
+  if (v.role === "guest")
+    where.push("guest_visible", "project=" + bind(v.project));
+  if (ids) where.push("id = ANY(string_to_array(" + bind(ids.join(",")) + ", ',')::integer[])");
+  const fields: Record<string, string> = {
+    project: "project",
+    component: "component",
+    version: "version",
+  };
+  if (v.role !== "guest")
+    Object.assign(fields, { assignee: "assignee", iteration: "iteration_id" });
+  for (const [key, col] of Object.entries(fields)) {
+    const term = input.get(key);
+    if (term)
+      where.push(
+        col + "=" + bind(key === "iteration" ? integer(term) : str(term)),
+      );
+  }
+  const state = input.get("status");
+  if (state === "withdrawn") where.push("withdrawn");
+  else if (state) where.push("NOT withdrawn", "status=" + bind(str(state)));
+  else if (input.get("view") === "mine" && v.role !== "guest")
+    where.push("status IN ('active','deferred')");
+  if (input.get("free") === "1" && v.role !== "guest")
+    where.push("assignee IS NULL", "status='open'", "NOT withdrawn");
+  if (input.has("severity") && input.get("severity") !== "")
+    where.push("severity=" + bind(integer(input.get("severity"), 3, 0)));
+  const term = input.get("q");
+  const mode = input.get("mode") || "text";
+  check(["text", "semantic", "combined"].includes(mode), "Unknown search mode");
+  const ranked = Boolean(term && mode !== "text");
+  let lexical = "", ref = "";
+  if (term && mode !== "semantic") {
+    ref = bind(str(term, 500));
+    lexical =
+      "(strpos(lower(source_id||' '||component||' '||title||' '||description),lower(" +
+        ref +
+        "))>0 OR to_tsvector('simple',title||' '||description) @@ plainto_tsquery('simple'," +
+        ref +
+        ") OR EXISTS (SELECT 1 FROM tracker_events e WHERE e.issue_id=tracker_issues.id AND e.kind='comment' " +
+        (v.role === "guest" ? "AND e.guest_visible " : "") +
+        "AND strpos(lower(e.body),lower(" +
+        ref +
+        "))>0) OR EXISTS (SELECT 1 FROM tracker_snapshots s WHERE s.issue_id=tracker_issues.id " +
+        (v.role === "guest" ? "AND s.guest_visible " : "") +
+        "AND (strpos(lower(concat_ws(' ',s.url,s.payload->>'title',s.payload->>'body')),lower(" +
+        ref +
+        "))>0 OR EXISTS (SELECT 1 FROM jsonb_array_elements(s.payload->'comments') c WHERE strpos(lower(c->>'body'),lower(" +
+        ref +
+        "))>0))))";
+    if (!ranked) where.push(lexical);
+  }
+  const sorts: Record<string, string> = {
+    id: "id",
+    severity: "severity",
+    component: "component",
+    project: "project",
+    status: "CASE WHEN withdrawn THEN 'Withdrawn' WHEN status='active' THEN 'In progress' WHEN status='deferred' THEN 'Deferred' WHEN status='done' THEN 'Done' ELSE 'Open' END",
+    version: "version",
+    source:
+      "ROW(split_part(source_id,'-',1),substring(source_id from '[0-9]+$')::numeric,source_id)",
+    title: "title",
+  };
+  if (v.role !== "guest")
+    Object.assign(sorts, { updated: "updated_at", assignee: "assignee" });
+  const order = (input.get("sort") || "-severity,source")
+    .split(",")
+    .slice(0, 5)
+    .map((k) => {
+      const desc = k.startsWith("-");
+      const key = desc ? k.slice(1) : k;
+      check(Object.hasOwn(sorts, key), "Unknown sort field");
+      return sorts[key] + (desc ? " DESC" : " ASC") + " NULLS LAST";
+    });
+  const page = integer(input.get("page") || 1, 1000000);
+  const include = input.get("include");
+  check(!include || include === "description", "Unknown issue list field");
+  const from =
+    " FROM tracker_issues" +
+    (where.length ? " WHERE " + where.join(" AND ") : "");
+  let prefix = "", source = from;
+  if (ranked) {
+    check(encodeQuery, "Semantic search is disabled on this server", 503);
+    const embedding = await encodeQuery(str(term, 500));
+    prefix = await rankedSearch(q, "SELECT *" + from, v.role === "guest",
+      bind(model), bind(vector(embedding)), lexical, ref);
+    source = " FROM eligible JOIN hits USING(id)";
+    if (!input.get("sort")) order.unshift("relevance DESC");
+  }
+  const rows = await q.rows(
+    prefix + "SELECT count(*) OVER() AS result_count," +
+      summary +
+      (v.role === "guest" ? "" : internal) +
+      (include === "description" ? ",description" : "") +
+      source +
+      " ORDER BY " +
+      order.join(",") +
+      ",id LIMIT 50 OFFSET " +
+      bind((page - 1) * 50),
+    args,
+  );
+  let total = Number(rows[0]?.result_count || 0);
+  if (!rows.length && page > 1) {
+    const [count] = await q.rows(prefix + "SELECT count(*) AS total" + source, args.slice(0, -1));
+    total = Number(count.total);
+  }
+  for (const row of rows) delete row.result_count;
+  return { rows, total, page };
+}
+export async function detail(q: Query, v: Viewer, id: number) {
+  const guest = v.role === "guest";
+  const [issue] = await q.rows(
+    "SELECT " +
+      summary +
+      ",description" +
+      (guest ? "" : internal) +
+      " FROM tracker_issues WHERE id=$1" +
+      (guest ? " AND guest_visible AND project=$2" : ""),
+    guest ? [id, v.project] : [id],
+  );
+  check(issue, "Issue not found", 404);
+  const history = await q.rows(
+    "SELECT e.id, e.actor, e.kind, e.body, e.created_at, e.guest_visible, f.name AS filename FROM tracker_events e LEFT JOIN tracker_files f ON f.event_id=e.id WHERE issue_id=$1" +
+      (guest ? " AND e.guest_visible" : "") +
+      " ORDER BY e.id",
+    [id],
+  );
+  const snapshots = await q.rows(
+    "SELECT id,url,fetched_at,publicly_readable,guest_visible,payload FROM tracker_snapshots WHERE issue_id=$1" +
+      (guest ? " AND guest_visible" : "") +
+      " ORDER BY id",
+    [id],
+  );
+  return { issue, history, snapshots };
+}
+export async function createIssue(q: Query, m: Member, data: Row) {
+  const project = str(data.project),
+    title = str(data.title, 500),
+    body = str(data.description, 200000);
+  check(
+    (await q.rows("SELECT name FROM tracker_projects WHERE name=$1", [project]))
+      .length,
+    "Project not found",
+    404,
+  );
+  const [issue] = await q.rows(
+    "INSERT INTO tracker_issues(project,source_id,title,description,component,severity,version) VALUES($1,'FB-'||nextval('tracker_source_seq'),$2,$3,$4,$5,$6) RETURNING id",
+    [
+      project,
+      title,
+      body,
+      str(data.component ?? "", 120, false),
+      integer(data.severity ?? 0, 3, 0),
+      str(data.version ?? "", 120, false),
+    ],
+  );
+  await event(q, issue.id, m.name, "created", "Issue created");
+  return issue;
+}
+export async function change(q: Query, m: Member, id: number, d: Row) {
+  const [old] = await q.rows(
+    "SELECT * FROM tracker_issues WHERE id=$1 FOR UPDATE",
+    [id],
+  );
+  check(old, "Issue not found", 404);
+  if (d.revision !== undefined)
+    check(
+      Number(old.revision) === integer(d.revision),
+      "This issue has changed. Refresh it and try again.",
+      409,
+    );
+  if (d.action === "comment") {
+    const body = str(d.body, 100000);
+    return {
+      event: await event(q, id, m.name, "comment", body, d.visible === true),
+    };
+  }
+  if (d.action === "edit") {
+    const title = str(d.title, 500),
+      description = str(d.description, 200000),
+      component = str(d.component ?? "", 120, false),
+      version = str(d.version ?? "", 120, false),
+      severity = integer(d.severity ?? 0, 3, 0);
+    await q.rows(
+      "UPDATE tracker_issues SET title=$2,description=$3,component=$4,severity=$5,version=$6 WHERE id=$1",
+      [id, title, description, component, severity, version],
+    );
+    return {
+      event: await event(
+        q,
+        id,
+        m.name,
+        "edited",
+        JSON.stringify({
+          previous: {
+            title: old.title,
+            description: old.description,
+            component: old.component,
+            severity: old.severity,
+            version: old.version,
+          },
+        }),
+      ),
+    };
+  }
+  if (d.action === "visibility") {
+    check(m.role === "owner", "Owner access required", 403);
+    check(typeof d.visible === "boolean", "Specify visibility");
+    await q.rows("UPDATE tracker_issues SET guest_visible=$2 WHERE id=$1", [
+      id,
+      d.visible,
+    ]);
+    return {
+      event: await event(
+        q,
+        id,
+        m.name,
+        "visibility",
+        d.visible ? "Issue shared with guests" : "Issue hidden from guests",
+      ),
+    };
+  }
+  if (d.action === "iteration") {
+    const iteration = d.iteration === null ? null : integer(d.iteration);
+    if (iteration !== null)
+      check(
+        (
+          await q.rows(
+            "SELECT id FROM tracker_iterations WHERE project=$1 AND id=$2",
+            [old.project, iteration],
+          )
+        ).length,
+        "Choose an existing iteration in this project",
+      );
+    await q.rows("UPDATE tracker_issues SET iteration_id=$2 WHERE id=$1", [
+      id,
+      iteration,
+    ]);
+    return {
+      event: await event(
+        q,
+        id,
+        m.name,
+        "iteration",
+        iteration === null
+          ? "Removed from iteration"
+          : "Iteration #" + iteration,
+      ),
+    };
+  }
+  let status = old.status,
+    assignee = old.assignee,
+    step = old.next_step,
+    message = "";
+  switch (d.action) {
+    case "claim":
+      if (assignee === m.name && status === "active")
+        return { status, assignee };
+      check(
+        !old.withdrawn &&
+          (!assignee || assignee === m.name) &&
+          status !== "done",
+        assignee ? "Already claimed by " + assignee : "Issue is closed",
+        409,
+      );
+      status = "active";
+      assignee = m.name;
+      message = "In progress";
+      break;
+    case "assign":
+      check(m.role === "owner", "Owner access required", 403);
+      check(!old.withdrawn && status !== "done", "Issue is closed", 409);
+      assignee = str(d.assignee, 100);
+      status = "active";
+      message = "Assigned to: " + assignee;
+      break;
+    case "defer":
+    case "release":
+    case "done":
+    case "reopen":
+      check(
+        !old.withdrawn &&
+          (m.role === "owner" ||
+            old.assignee === m.name ||
+            (!old.assignee && d.action === "reopen")),
+        "Another team member owns this issue",
+        409,
+      );
+      if (d.action === "reopen") {
+        check(status === "done", "Issue is already open", 409);
+        status = "open";
+        assignee = null;
+        step = "";
+        message = "Reopened";
+      }
+      if (d.action === "done") {
+        check(status !== "done", "Issue is already complete", 409);
+        status = "done";
+        message = "Done";
+        step = "";
+      }
+      if (d.action === "defer") {
+        check(assignee && status === "active", "Claim the issue first", 409);
+        status = "deferred";
+        step = str(d.note, 3000);
+        message = "Deferred: " + step;
+      }
+      if (d.action === "release") {
+        check(assignee && status !== "done", "No active assignee", 409);
+        assignee = null;
+        status = "open";
+        step = str(d.note ?? "", 3000, false);
+        message = "Released" + (step ? " — " + step : "");
+      }
+      break;
+    default:
+      check(false, "Unknown action");
+  }
+  await q.rows(
+    "UPDATE tracker_issues SET status=$2,assignee=$3,next_step=$4 WHERE id=$1",
+    [id, status, assignee, step],
+  );
+  await event(q, id, m.name, "status", message);
+  return { status, assignee };
+}
+
+async function classifyBatch(db: Database, member: Member, items: unknown) {
+  check(Array.isArray(items) && items.length > 0 && items.length <= 1000,
+    "Provide 1 to 1,000 issue updates");
+  const patches = new Map<number, { revision: number; component?: string; severity?: number }>();
+  for (const item of items) {
+    check(item && typeof item === "object" && !Array.isArray(item), "Expected an issue update");
+    const id = integer(item.id);
+    check(!patches.has(id), "Duplicate issue ID: " + id);
+    check(Object.keys(item).every((key) => ["id", "revision", "component", "severity"].includes(key)),
+      "Unknown classification field for issue " + id);
+    check(item.component !== undefined || item.severity !== undefined, "Missing classification for issue " + id);
+    patches.set(id, {
+      revision: integer(item.revision),
+      component: item.component === undefined ? undefined : str(item.component, 120, false),
+      severity: item.severity === undefined ? undefined : integer(item.severity, 3, 0),
+    });
+  }
+  return db.transaction(async (q) => {
+    const rows = await q.rows(
+      `SELECT id,revision,component,severity FROM tracker_issues
+       WHERE id IN (SELECT value::bigint FROM jsonb_array_elements_text($1::text::jsonb))
+       ORDER BY id FOR UPDATE`, [JSON.stringify([...patches.keys()])]);
+    if (rows.length !== patches.size) {
+      const found = new Set(rows.map((r) => Number(r.id)));
+      throw new RequestError(404, "Issue not found: " + [...patches.keys()].filter((id) => !found.has(id)).join(", "));
+    }
+    const conflicts = rows.filter((r) => patches.get(Number(r.id))!.revision !== Number(r.revision))
+      .map((r) => Number(r.id));
+    if (conflicts.length) throw new RequestError(409, "Issue revisions have changed", conflicts);
+
+    const labels = ["Unrated", "Low", "Medium", "High"];
+    let updated = 0;
+    for (const row of rows) {
+      const id = Number(row.id);
+      const patch = patches.get(id)!;
+      const component = patch.component ?? row.component;
+      const severity = patch.severity ?? row.severity;
+      const changes: string[] = [];
+      if (component !== row.component) changes.push("Component: " + (row.component || "—") + " → " + (component || "—"));
+      if (severity !== row.severity) changes.push("Severity: " + labels[row.severity] + " → " + labels[severity]);
+      if (!changes.length) continue;
+      await q.rows("UPDATE tracker_issues SET component=$2,severity=$3 WHERE id=$1", [id, component, severity]);
+      await event(q, id, member.name, "classified", changes.join("\n"));
+      updated++;
+    }
+    return { updated, unchanged: rows.length - updated };
+  });
+}
+export async function batch(db: Database, m: Member, d: Row) {
+  if (d.action === "classify") return classifyBatch(db, m, d.items);
+  check(
+    Array.isArray(d.ids) && d.ids.length > 0 && d.ids.length <= 1000,
+    "Select 1 to 1,000 issues",
+  );
+  check(
+    ["iteration", "assign", "visibility"].includes(d.action),
+    "Unsupported bulk action",
+  );
+  const ids = [...new Set<number>(d.ids.map((v: unknown) => integer(v)))].sort(
+    (a, b) => a - b,
+  );
+  return db.transaction(async (q) => {
+    for (const id of ids) await change(q, m, id, d);
+    return { updated: ids.length };
+  });
+}

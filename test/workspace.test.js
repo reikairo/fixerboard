@@ -1,0 +1,310 @@
+import { test, after, before } from "node:test";
+import assert from "node:assert/strict";
+import { generateKeyPairSync, sign, randomBytes } from "node:crypto";
+import { openDatabase, migrate } from "../src/db.ts";
+import {
+  change,
+  createIssue,
+  batch,
+  detail,
+  listIssues,
+} from "../src/issues.ts";
+import { backlog, indexCoverage, saveVectors, similar } from "../src/search.ts";
+import { signedMessage, authenticateMachine } from "../src/machine.ts";
+import { fetchSnapshot, attachSnapshot } from "../src/github.ts";
+
+let db;
+const owner = { role: "owner", name: "Operator" },
+  one = { role: "agent", name: "Alpha" },
+  two = { role: "agent", name: "Beta" };
+const project = "Workbench",
+  guest = { role: "guest", project };
+const create = (title) =>
+  db.transaction((q) =>
+    createIssue(q, one, {
+      project,
+      title,
+      description: title + " details",
+      component: "Renderer",
+    }),
+  );
+const act = (who, id, action, fields = {}) =>
+  db.transaction((q) => change(q, who, id, { action, ...fields }));
+before(async () => {
+  if (!process.env.FIXERBOARD_TEST_DATABASE_URL)
+    delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = process.env.FIXERBOARD_TEST_DATABASE_URL;
+  process.env.FIXERBOARD_LOCAL_DB = "memory://";
+  db = await openDatabase();
+  await migrate(db);
+  await db.rows("INSERT INTO tracker_projects(name) VALUES($1)", [project]);
+});
+after(async () => {
+  await db?.close();
+});
+
+test("simultaneous claims give one assignee, preserved when deferred and resumed", async () => {
+  const { id } = await create("Rendering");
+  const attempts = await Promise.allSettled([
+    act(one, id, "claim"),
+    act(two, id, "claim"),
+  ]);
+  assert.equal(attempts.filter((a) => a.status === "fulfilled").length, 1);
+  assert.equal(
+    attempts.find((a) => a.status === "rejected").reason.status,
+    409,
+  );
+  const who = attempts[0].status === "fulfilled" ? one : two;
+  await act(who, id, "defer", { note: "Compare saved frame" });
+  const mine = await listIssues(
+    db,
+    who,
+    new URLSearchParams({ assignee: who.name, status: "deferred" }),
+  );
+  assert.equal(String(mine.rows[0].id), String(id));
+  assert.equal(mine.rows[0].next_step, "Compare saved frame");
+  await act(who, id, "claim");
+  const result = await detail(db, who, id);
+  assert.equal(result.issue.status, "active");
+  assert.equal(result.history.length, 4);
+  await assert.rejects(
+    act(who, id, "comment", { revision: 1, body: "stale" }),
+    { status: 409 },
+  );
+});
+
+test("batch assignment is atomic, and private comments are absent from guest search and history", async () => {
+  const { id } = await create("Window");
+  await assert.rejects(
+    batch(db, owner, {
+      ids: [id, 2147483647],
+      action: "assign",
+      assignee: "Operator",
+    }),
+    { status: 404 },
+  );
+  assert.equal((await detail(db, owner, id)).issue.assignee, null);
+  await act(one, id, "comment", { body: "internal-words" });
+  await act(one, id, "comment", { body: "shared-words", visible: true });
+  await assert.rejects(detail(db, guest, id), { status: 404 });
+  await act(owner, id, "visibility", { visible: true });
+  const found = await detail(db, guest, id);
+  assert.deepEqual(
+    found.history.map((e) => e.body),
+    ["shared-words"],
+  );
+  assert(!Object.hasOwn(found.issue, "revision"));
+  for (const [q, total] of [
+    ["internal-words", 0],
+    ["shared-words", 1],
+    ["Renderer", 1],
+  ]) {
+    assert.equal(
+      (await listIssues(db, guest, new URLSearchParams({ q }))).total,
+      total,
+    );
+  }
+});
+
+test("hybrid search includes closed issues and drops embeddings of superseded content", async () => {
+  const { id } = await create("Picker colours");
+  await act(one, id, "claim");
+  await act(one, id, "done");
+  const doc = (await backlog(db)).find((d) => d.key === "i:" + id + ":1");
+  const embedding = [1, ...Array(2559).fill(0)];
+  const item = { key: doc.key, digest: doc.digest, embedding };
+  assert.equal((await saveVectors(db, [item])).updated, 1);
+  const result = await similar(db, project, "Palette", embedding);
+  assert.equal(result[0].id, String(id));
+  await act(owner, id, "edit", {
+    title: "New heading",
+    description: "Changed description",
+  });
+  assert.equal((await saveVectors(db, [item])).updated, 0);
+  assert.equal((await similar(db, project, "Palette", embedding)).length, 0);
+});
+
+test("upgrading retires E5 and BGE vectors and schedules their documents for Qwen3", async () => {
+  const { id } = await create("Model upgrade");
+  const key = "i:" + id + ":1";
+  const doc = (await backlog(db)).find(row => row.key === key);
+  const oldVector = Array(384).fill(0.05);
+  await db.rows("INSERT INTO tracker_vectors VALUES($1,$2,$3,$4::text::real[])", [
+    key, "intfloat/multilingual-e5-small", doc.digest, "{" + oldVector.join(",") + "}",
+  ]);
+  const bgeVector = Array(1024).fill(0.03125);
+  await db.rows("INSERT INTO tracker_vectors VALUES($1,$2,$3,$4::text::real[])", [
+    key, "BAAI/bge-m3", doc.digest, "{" + bgeVector.join(",") + "}",
+  ]);
+  await migrate(db);
+  assert.equal((await db.rows("SELECT doc_key FROM tracker_vectors WHERE doc_key=$1", [key])).length, 0);
+  assert.ok((await backlog(db)).some(row => row.key === key));
+  for (const embedding of [oldVector, bgeVector])
+    await assert.rejects(saveVectors(db, [{ ...doc, embedding }]), /2560-dimensional/);
+});
+
+test("browser search ranks visible current fragments and counts index coverage", async () => {
+  const a = await create("Frozen canvas");
+  const b = await create("Brush latency");
+  const ids = [a.id, b.id];
+  await act(owner, a.id, "visibility", { visible: true });
+  await act(owner, b.id, "visibility", { visible: true });
+  const before = await indexCoverage(db, guest);
+  await act(one, b.id, "comment", { body: "Private diagnosis" });
+  assert.deepEqual(await indexCoverage(db, guest), before);
+  const pending = await backlog(db);
+  const embedding = [1, ...Array(2559).fill(0)];
+  const saved = pending.filter(d => d.key === "i:" + a.id + ":1" || d.body === "Private diagnosis");
+  assert.equal((await saveVectors(db, saved.map(d => ({ ...d, embedding })))).updated, 2);
+  assert.deepEqual(await indexCoverage(db, guest), { ...before, indexed: before.indexed + 1 });
+  const run = async (viewer, mode, extra = {}) => {
+    const result = await listIssues(db, viewer, new URLSearchParams({ q: "latency", mode, ...extra }),
+      ids, mode === "text" ? undefined : async () => embedding);
+    return result.rows.map(row => String(row.id));
+  };
+  assert.deepEqual(await run(guest, "text"), [String(b.id)]);
+  assert.deepEqual(await run(guest, "semantic"), [String(a.id)]);
+  assert.deepEqual(new Set(await run(owner, "semantic")), new Set(ids.map(String)));
+  assert.deepEqual(new Set(await run(guest, "combined")), new Set(ids.map(String)));
+  assert.deepEqual(await run(guest, "combined", { component: "Other" }), []);
+  await act(owner, a.id, "edit", { title: "Updated canvas", description: "Updated details" });
+  assert.deepEqual(await indexCoverage(db, guest), before);
+  assert.deepEqual(await run(guest, "semantic"), []);
+});
+
+test("a machine request authenticates once and binds its actor, endpoint and body", async () => {
+  const pair = generateKeyPairSync("ec", { namedCurve: "prime256v1" }),
+    origin = "https://tracker.example",
+    method = "POST",
+    path = "/agent/api/issues";
+  const keys = { mac: pair.publicKey.export({ type: "spki", format: "pem" }) };
+  const body = Buffer.from("{}"),
+    time = String(Math.floor(Date.now() / 1000)),
+    nonce = randomBytes(24).toString("base64url");
+  const headers = {
+    "x-fb-device": "mac",
+    "x-fb-actor": Buffer.from("Alpha").toString("base64url"),
+    "x-fb-time": time,
+    "x-fb-nonce": nonce,
+    "x-fb-signature": sign(
+      "sha256",
+      signedMessage(origin, method, path, "mac", "Alpha", time, nonce, body),
+      pair.privateKey,
+    ).toString("base64url"),
+  };
+  await assert.rejects(
+    authenticateMachine(
+      db,
+      keys,
+      origin,
+      method,
+      path,
+      headers,
+      Buffer.from("other"),
+    ),
+    { status: 401 },
+  );
+  await assert.rejects(
+    authenticateMachine(
+      db,
+      keys,
+      origin,
+      method,
+      path,
+      { ...headers, "x-fb-actor": "QmV0YQ" },
+      body,
+    ),
+    { status: 401 },
+  );
+  await assert.rejects(
+    authenticateMachine(db, keys, origin, method, path + "/1", headers, body),
+    { status: 401 },
+  );
+  assert.deepEqual(
+    await authenticateMachine(db, keys, origin, method, path, headers, body),
+    one,
+  );
+  await assert.rejects(
+    authenticateMachine(db, keys, origin, method, path, headers, body),
+    { status: 409 },
+  );
+});
+
+test("GitHub copy retains public discussion locally and becomes private on private refresh", async (t) => {
+  const url = "https://github.com/example/project/issues/12";
+  const network = t.mock.method(globalThis, "fetch", async (input) =>
+    Response.json(
+      String(input).includes("/comments?")
+        ? [{ id: 1, user: { login: "Author" }, body: "Original comment" }]
+        : {
+            title: "Example",
+            body: "Original body",
+            state: "open",
+            labels: [],
+          },
+    ),
+  );
+  const snap = await fetchSnapshot(url);
+  assert.equal(network.mock.callCount(), 2);
+  const { id } = await create("Source issue");
+  await act(owner, id, "visibility", { visible: true });
+  await db.transaction((q) => attachSnapshot(q, id, one, snap));
+  assert.equal(
+    (await detail(db, guest, id)).snapshots[0].payload.comments[0].body,
+    "Original comment",
+  );
+  await db.transaction((q) =>
+    attachSnapshot(q, id, owner, { ...snap, publicly_readable: false }),
+  );
+  assert.equal((await detail(db, guest, id)).snapshots.length, 0);
+  assert.equal(network.mock.callCount(), 2);
+});
+
+test("issue history preserves comments and the wording of a deferral note", async () => {
+  const title = "A row is missing after reloading";
+  const note = "Check the source file — résumé.csv";
+  const { id } = await create(title);
+  await act(one, id, "claim");
+  await act(one, id, "defer", { note });
+  await act(one, id, "comment", { body: "Issue created" });
+  const { issue, history } = await detail(db, owner, id);
+  assert.equal(issue.title, title);
+  assert.deepEqual(history.map(e => [e.kind, e.body]), [
+    ["created", "Issue created"],
+    ["status", "In progress"],
+    ["status", "Deferred: " + note],
+    ["comment", "Issue created"],
+  ]);
+});
+
+test("classification patches only supplied fields and rejects a stale batch atomically", async () => {
+  const a = await create("Classify primary");
+  const b = await create("Classify secondary");
+  const classify = (items) => batch(db, one, { action: "classify", items });
+  const get = async (id) => (await detail(db, one, id)).issue;
+  const first = await get(a.id);
+  const second = await get(b.id);
+  const fields = { id: a.id, revision: first.revision, severity: 3 };
+  const area = { id: b.id, revision: second.revision, component: "CSV" };
+  await assert.rejects(classify([fields, { ...area, revision: second.revision + 1 }]),
+    (e) => e.status === 409 && e.conflicts[0] === Number(b.id));
+  assert.deepEqual(await get(a.id), first);
+  await assert.rejects(classify([fields, fields]), { status: 400 });
+  await assert.rejects(classify([{ ...fields, title: "ignored?" }]), { status: 400 });
+  assert.deepEqual(await classify([area, fields]), { updated: 2, unchanged: 0 });
+  const updated = await get(a.id);
+  assert.equal(updated.component, first.component);
+  assert.equal(updated.description, first.description);
+  assert.equal(updated.severity, 3);
+  assert.equal(updated.revision, first.revision + 1);
+  assert.equal((await get(b.id)).severity, second.severity);
+  assert.deepEqual(await classify([{ ...fields, revision: updated.revision }]), { updated: 0, unchanged: 1 });
+  assert.equal((await get(a.id)).revision, updated.revision);
+  const history = (await detail(db, one, a.id)).history.at(-1);
+  assert.equal(history.actor, one.name);
+  assert.equal(history.kind, "classified");
+  assert.equal(history.guest_visible, false);
+  const list = await listIssues(db, one, new URLSearchParams({ include: "description", q: first.title }));
+  assert.equal(list.rows[0].description, first.description);
+  assert.equal(list.rows[0].revision, updated.revision);
+});

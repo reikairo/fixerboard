@@ -1,0 +1,7 @@
+node_modules/
+.env
+.env.*
+owner-setup
+*.sealed
+*.log
+/public/app.js

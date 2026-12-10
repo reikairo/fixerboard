@@ -1,0 +1,902 @@
+import { backlog, saveVectors } from "../src/search.ts";
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { readFile } from "node:fs/promises";
+import { parseReport } from "../src/catalog.ts";
+import { randomBytes } from "node:crypto";
+import { chromium, expect } from "@playwright/test";
+import { openDatabase, migrate } from "../src/db.ts";
+import { server } from "../src/http.ts";
+
+// Measure the visible interval in the page, independently of Playwright polling.
+function trackLoading({ status, content, text }) {
+  window.loadingSample = new Promise(resolve => {
+    let shown, positionWhileLoading;
+    const position = element => {
+      const box = element.getBoundingClientRect();
+      return [box.left + scrollX, box.top + scrollY];
+    };
+    const observe = () => {
+      const indicator = document.querySelector(status);
+      const visible = indicator && !indicator.hidden && !indicator.closest("details:not([open])") && indicator.getClientRects().length;
+      const result = document.querySelector(content);
+      if (visible) {
+        shown ??= performance.now();
+        if (result && (!text || result.textContent.includes(text))) positionWhileLoading = position(result);
+      } else if (shown !== undefined) {
+        observer.disconnect();
+        resolve({ duration: performance.now() - shown, positionWhileLoading, finalPosition: result && position(result) });
+      }
+    };
+    const observer = new MutationObserver(observe);
+    observer.observe(document, { subtree: true, childList: true, attributes: true });
+    observe();
+  });
+}
+async function checkLoading(page, checkPosition = false) {
+  const sample = await page.evaluate(() => window.loadingSample);
+  assert(sample.duration >= 1000 / 3, "Loading disappeared after " + sample.duration + " ms");
+  assert(sample.positionWhileLoading, "Ready content was held back until Loading disappeared");
+  if (checkPosition) assert.deepEqual(sample.finalPosition, sample.positionWhileLoading);
+}
+
+delete process.env.DATABASE_URL;
+process.env.FIXERBOARD_LOCAL_DB = "memory://";
+const db = await openDatabase();
+const web = createServer();
+let browser;
+try {
+  await migrate(db);
+  await new Promise((resolve, reject) =>
+    web.once("error", reject).listen(0, "127.0.0.1", resolve),
+  );
+  const origin = "http://localhost:" + web.address().port;
+  const apiOrigin = "http://127.0.0.1:" + web.address().port;
+  const bootstrap = randomBytes(32).toString("hex");
+  const embedding = [1, ...Array(2559).fill(0)];
+  web.on(
+    "request",
+    server(db, { origin, apiOrigin, owner: "Operator", bootstrap, encodeQuery: async () => embedding }).listeners(
+      "request",
+    )[0],
+  );
+  browser = await chromium.launch();
+  const owner = await browser.newContext({
+    viewport: { width: 1440, height: 940 },
+  });
+  assert.equal((await owner.request.get(origin + "/agent/api/issues")).status(), 403);
+  assert.equal((await owner.request.get(apiOrigin + "/api/issues")).status(), 403);
+  assert.equal((await owner.request.get(apiOrigin + "/agent/api/issues")).status(), 401);
+  const page = await owner.newPage();
+  page.on("pageerror", (err) => console.error(err));
+  const cdp = await owner.newCDPSession(page);
+  await cdp.send("WebAuthn.enable");
+  await cdp.send("WebAuthn.addVirtualAuthenticator", {
+    options: {
+      protocol: "ctap2",
+      transport: "internal",
+      hasResidentKey: true,
+      hasUserVerification: true,
+      isUserVerified: true,
+      automaticPresenceSimulation: true,
+    },
+  });
+  assert.equal(
+    (
+      await owner.request.get(origin + "/api/issues", {
+        headers: { "x-fixerboard-agent": "example" },
+      })
+    ).status(),
+    401,
+  );
+  await page.addInitScript(trackLoading, { status: ".page-loading", content: "#app .login" });
+  await page.goto(origin);
+  await checkLoading(page);
+  await page.getByText("Set up owner access").click();
+  await page.getByLabel("Setup code").fill(bootstrap);
+  await page.locator("#setup button").click();
+  await expect(
+    page.getByRole("heading", { name: "Issues", exact: true }),
+  ).toBeVisible();
+  assert.deepEqual(await (await owner.request.get(origin + "/api/projects")).json(), []);
+  await page.getByRole("link", { name: "Projects", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Projects", exact: true })).toBeVisible();
+  const projectTable = page.getByRole("table", { name: "Projects" });
+  await expect(projectTable.getByRole("columnheader")).toHaveText(["Project", "Report prefixes"]);
+  await expect(projectTable.getByRole("cell")).toHaveText(["No projects yet."]);
+  await page.getByRole("button", { name: "Add project" }).click();
+  await page.getByLabel("Name", { exact: true }).fill("Example Engine");
+  await page.getByLabel("Report prefix (optional)").fill("eng");
+  await page.getByRole("button", { name: "Create", exact: true }).click();
+  await expect(projectTable.getByRole("row").filter({ hasText: "Example Engine" }).getByRole("cell")).toHaveText(["Example Engine", "ENG"]);
+  await owner.request.post(origin + "/api/projects", { headers: { Origin: origin }, data: { name: "Workbench" } });
+  await owner.request.post(origin + "/api/projects", { headers: { Origin: origin }, data: { name: "Example Engine", prefix: "LIB" } });
+  await page.reload();
+  const workbenchCells = projectTable.getByRole("row").filter({ hasText: "Workbench" }).getByRole("cell");
+  await expect(workbenchCells).toHaveText(["Workbench", "—"]);
+  await page.setViewportSize({ width: 390, height: 800 });
+  await expect(projectTable.getByRole("cell", { name: "ENG, LIB" })).toBeInViewport();
+  await page.setViewportSize({ width: 1440, height: 940 });
+  await page.getByRole("button", { name: "Add report prefix" }).click();
+  await page.locator("dialog").getByLabel("Project", { exact: true }).selectOption("Workbench");
+  await page.getByLabel("Report prefix", { exact: true }).fill("ENG");
+  await page.getByRole("button", { name: "Add", exact: true }).click();
+  await expect(page.locator('dialog [role="alert"]')).toContainText("belongs to another project");
+  await page.getByLabel("Report prefix", { exact: true }).fill("WORK2");
+  await page.getByRole("button", { name: "Add", exact: true }).click();
+  await expect(workbenchCells).toHaveText(["Workbench", "WORK2"]);
+  await page.getByRole("link", { name: "Issues", exact: true }).click();
+  const seed = await owner.request.post(origin + "/api/issues", {
+    headers: { Origin: origin },
+    data: { project: "Example Engine", title: "Index sorting", description: "Sorting fixture", component: "Index", version: "v2" },
+  });
+  assert.equal(seed.status(), 201);
+  for (const component of ["Index", "Combat"]) {
+    const response = await owner.request.post(origin + "/api/issues", {
+      headers: { Origin: origin },
+      data: { project: "Workbench", title: component, description: "Component fixture", component },
+    });
+    assert.equal(response.status(), 201);
+  }
+  await page.getByRole("button", { name: "+ New issue" }).click();
+  await page
+    .getByLabel("Title", { exact: true })
+    .fill("Search skips the last result");
+  const referenceLine = "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt";
+  const description = [
+    referenceLine,
+    "",
+    "After calling `LoadFile`, the list stays empty.",
+    "",
+    "- **Observed**",
+    "- <i>literal HTML</i>",
+    "",
+    "```text",
+    "first\nsecond",
+    "```",
+  ].join("\n");
+  await page.getByLabel("Description and evidence").fill(description);
+  const picker = page.getByRole("dialog").getByLabel("Component", { exact: true });
+  await picker.selectOption({ label: "Index" });
+  await picker.selectOption({ label: "New component…" });
+  await page.getByLabel("New component name").fill("Search");
+  await page.getByLabel("Version", { exact: true }).last().fill("v1");
+  await page.getByRole("button", { name: "Create", exact: true }).click();
+  const prose = page.locator(".card .prose").first();
+  await expect(prose.locator("p code")).toHaveText("LoadFile");
+  await expect(prose.locator("li strong")).toHaveText("Observed");
+  await expect(prose.locator("li").last()).toHaveText("<i>literal HTML</i>");
+  await expect(prose.locator("pre code")).toHaveText("first\nsecond\n");
+  const issueResponse = await owner.request.get(page.url().replace("/issues/", "/api/issues/"));
+  assert.equal((await issueResponse.json()).issue.description, description);
+  await page.getByRole("button", { name: "Claim issue" }).click();
+  await expect(page.getByRole("button", { name: "Defer" })).toBeVisible();
+  await page.getByRole("button", { name: "Comment" }).click();
+  await page.getByLabel("Text", { exact: true }).fill("**Internal observation**");
+  await page.getByRole("button", { name: "Add" }).click();
+  await expect(page.locator(".history strong")).toHaveText("Internal observation");
+  await page.getByRole("button", { name: "Share with guests" }).click();
+  await expect(
+    page.getByRole("button", { name: "Hide from guests", exact: true }),
+  ).toBeVisible();
+  const issueURL = page.url();
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  await expect(picker).toHaveValue("Search");
+  await page.getByRole("button", { name: "Cancel" }).click();
+  await page.goto(origin + "/?project=Example+Engine");
+  const bulk = page.getByRole("group", { name: "Selection actions" });
+  const rowCheck = page.locator("tbody input[data-id]").first();
+  const selectPage = page.getByLabel("Select this page");
+  const searchInput = page.locator('#filters input[name="q"]');
+  const coverage = page.locator("#index-coverage");
+  const mode = page.getByLabel("Search mode");
+  await expect(coverage).toContainText("Semantic results may be incomplete");
+  await expect(mode).toHaveValue("");
+  for (let docs = await backlog(db); docs.length; docs = await backlog(db))
+    await saveVectors(db, docs.map(doc => ({ ...doc, embedding })));
+  await expect(coverage).toBeHidden({ timeout: 12000 });
+  for (const value of ["semantic", "combined"]) {
+    await mode.selectOption(value);
+    await searchInput.fill("Different wording");
+    await page.getByRole("button", { name: "Search", exact: true }).click();
+    await expect.poll(() => new URL(page.url()).searchParams.get("mode")).toBe(value);
+    await expect(page.locator("tbody tr").first()).toBeVisible();
+  }
+  await page.goto(origin + "/?project=Example+Engine");
+  await page.getByLabel("Component", { exact: true }).focus();
+  await page.keyboard.press("Tab");
+  await expect(searchInput).toBeFocused();
+  await expect(searchInput).toHaveValue("");
+  await expect(searchInput).not.toHaveCSS("box-shadow", "none");
+  await page.keyboard.press("Tab");
+  await expect(searchInput).toHaveCSS("box-shadow", "none");
+  await expect(page.getByLabel("Search mode")).toBeFocused();
+  await rowCheck.focus();
+  await expect(rowCheck).not.toBeChecked();
+  await expect(rowCheck).not.toHaveCSS("box-shadow", "none");
+  await page.keyboard.press("Space");
+  await expect(rowCheck).toBeChecked();
+  await expect(rowCheck).not.toHaveCSS("box-shadow", "none");
+  await page.emulateMedia({ forcedColors: "active" });
+  await expect(rowCheck).toHaveCSS("outline-style", "solid");
+  await page.emulateMedia({ forcedColors: "none" });
+  await page.keyboard.press("Space");
+  await page.keyboard.press("Tab");
+  await expect(rowCheck).toHaveCSS("box-shadow", "none");
+  const clearSelection = bulk.getByRole("button", { name: "Clear selection" });
+  const topPager = page.getByRole("navigation", { name: "Issue pages (above list)" });
+  const firstRowTop = () => page.locator("tbody tr").first().evaluate(
+    (row) => row.getBoundingClientRect().top + window.scrollY,
+  );
+  for (const width of [390, 1440]) {
+    await page.setViewportSize({ width, height: 940 });
+    const clearBox = await clearSelection.boundingBox();
+    const firstBox = await topPager.getByRole("button", { name: "First", exact: true }).boundingBox();
+    if (width === 390) {
+      assert(firstBox.y >= clearBox.y + clearBox.height);
+      const table = page.locator(".table-wrap");
+      const bounds = await table.boundingBox();
+      assert(bounds.x <= 5 && width - bounds.x - bounds.width <= 5);
+      assert((await rowCheck.boundingBox()).width >= 24);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
+      await table.evaluate((el) => { el.scrollLeft = el.scrollWidth; });
+      await expect(table.getByRole("button", { name: "Sort by Version" })).toBeInViewport();
+      await table.evaluate((el) => { el.scrollLeft = 0; });
+    } else {
+      assert(Math.abs(clearBox.y + clearBox.height / 2 - firstBox.y - firstBox.height / 2) < 1);
+      assert(firstBox.x >= clearBox.x + clearBox.width);
+    }
+    await expect(bulk.getByRole("button")).toHaveCount(4);
+    await expect(bulk.locator("button:disabled")).toHaveCount(4);
+    const top = await firstRowTop();
+    await rowCheck.check();
+    await expect(bulk.locator("output")).toHaveText("1");
+    await expect(bulk.locator("button:enabled")).toHaveCount(4);
+    assert.equal(await firstRowTop(), top);
+    await rowCheck.uncheck();
+    await expect(clearSelection).toBeDisabled();
+    assert.equal(await firstRowTop(), top);
+    await selectPage.check();
+    await expect(bulk.locator("output")).toHaveText("2");
+    await clearSelection.click();
+    await expect(selectPage).not.toBeChecked();
+    await expect(bulk.locator("button:disabled")).toHaveCount(4);
+    assert.equal(await firstRowTop(), top);
+  }
+  await page.getByText("More filters and sorting").click();
+  const filterPicker = page.locator("#filters").getByLabel("Component", { exact: true });
+  const headings = page.locator(".table-wrap thead");
+  const headingOffsets = () => headings.evaluate(head => {
+    const left = head.getBoundingClientRect().left;
+    return [...head.querySelectorAll("th, [data-sort]")].map(el => el.getBoundingClientRect().left - left);
+  });
+  for (const width of [390, 800, 1440]) {
+    await page.setViewportSize({ width, height: 940 });
+    const before = await headingOffsets();
+    for (const field of ["source", "severity"]) {
+      const button = headings.locator('[data-sort="' + field + '"]');
+      for (const arrow of ["↑", "↓", ""]) {
+        await button.click();
+        await expect(button.locator("span")).toHaveText(arrow);
+        assert.deepEqual(await headingOffsets(), before);
+      }
+    }
+  }
+  await expect(filterPicker.locator("option")).toHaveText(["All", "Index", "Search"]);
+  const projectPicker = page.locator("#filters").getByLabel("Project", { exact: true });
+  await filterPicker.selectOption("Search");
+  await projectPicker.selectOption("Workbench");
+  await expect(filterPicker.locator("option")).toHaveText(["All", "Combat", "Index"]);
+  await expect(filterPicker).toHaveValue("");
+  await filterPicker.selectOption("Index");
+  await projectPicker.selectOption("");
+  await expect(filterPicker.locator("option")).toHaveText(["All", "Combat", "Index", "Search"]);
+  await projectPicker.selectOption("Example Engine");
+  await expect(filterPicker).toHaveValue("Index");
+  await filterPicker.selectOption("Search");
+  const beforeApply = await page.evaluate(() => performance.timeOrigin);
+  await page.getByRole("button", { name: "Apply", exact: true }).click();
+  await expect(page.locator("tbody tr")).toHaveCount(1);
+  assert.equal(await page.evaluate(() => performance.timeOrigin), beforeApply);
+  await page.goto(origin + "/?project=Example+Engine&page=2");
+  const filtersDocument = await page.evaluate(() => performance.timeOrigin);
+  const byVersion = page.getByRole("button", { name: "Sort by Version", exact: true });
+  const versionCells = page.locator("tbody tr td:last-child");
+  await byVersion.click();
+  await expect(versionCells).toHaveText(["v1", "v2"]);
+  assert.equal(new URL(page.url()).searchParams.get("page"), null);
+  await byVersion.click();
+  await expect(versionCells).toHaveText(["v2", "v1"]);
+  await byVersion.click();
+  await expect.poll(() => new URL(page.url()).searchParams.get("sort")).toBeNull();
+  assert.equal(new URL(page.url()).searchParams.get("project"), "Example Engine");
+  const search = page.getByRole("button", { name: "Search", exact: true });
+  const reset = page.getByRole("button", { name: "Reset", exact: true });
+  const searchQuery = url => url.pathname === "/api/issues" && url.searchParams.get("q") === "Index sorting";
+  const releaseSearch = Promise.withResolvers();
+  await page.route(searchQuery, async route => {
+    await releaseSearch.promise;
+    await route.continue();
+  }, { times: 1 });
+  await searchInput.fill("Index sorting");
+  try {
+    await search.click();
+    await expect(page.locator(".page-loading")).toBeVisible();
+    await expect(versionCells).toHaveCount(2);
+  } finally {
+    releaseSearch.resolve();
+  }
+  await expect(versionCells).toHaveText(["v2"]);
+  await expect.poll(() => new URL(page.url()).searchParams.get("q")).toBe("Index sorting");
+  const requestedSearch = page.url();
+  const resetQuery = url => url.pathname === "/api/issues" && !url.searchParams.size;
+  await page.route(resetQuery, route => route.fulfill({ status: 503, json: { error: "Reset failed" } }), { times: 1 });
+  await reset.click();
+  await expect(page.locator("#error")).toHaveText("Reset failed");
+  await expect(versionCells).toHaveText(["v2"]);
+  assert.equal(page.url(), requestedSearch);
+  await reset.click();
+  await expect(projectPicker).toHaveValue("");
+  await expect(searchInput).toHaveValue("");
+  await expect(versionCells).toHaveCount(4);
+  assert.equal(page.url(), origin + "/");
+  await page.goBack();
+  await expect(searchInput).toHaveValue("Index sorting");
+  await expect(projectPicker).toHaveValue("Example Engine");
+  await expect(versionCells).toHaveText(["v2"]);
+  await page.goForward();
+  await expect(versionCells).toHaveCount(4);
+
+  const firstSortStarted = Promise.withResolvers();
+  const releaseFirstSort = Promise.withResolvers();
+  await page.route(url => url.pathname === "/api/issues" && url.searchParams.get("sort") === "version", async route => {
+    firstSortStarted.resolve();
+    await releaseFirstSort.promise;
+    await route.continue();
+  }, { times: 1 });
+  try {
+    await byVersion.click();
+    await firstSortStarted.promise;
+    await byVersion.click();
+    await expect(byVersion.locator("..")).toHaveAttribute("aria-sort", "descending");
+  } finally {
+    releaseFirstSort.resolve();
+  }
+  assert.equal(new URL(page.url()).searchParams.get("sort"), "-version");
+  assert.equal(await page.evaluate(() => performance.timeOrigin), filtersDocument);
+  await page.goto(origin + "/?view=mine");
+  const mineDocument = await page.evaluate(() => performance.timeOrigin);
+  await expect(page.getByRole("heading", { name: "My issues" })).toBeVisible();
+  await reset.click();
+  await expect(page.getByRole("heading", { name: "Issues", exact: true })).toBeVisible();
+  await expect(versionCells).toHaveCount(4);
+  await page.goBack();
+  await expect(page.getByRole("heading", { name: "My issues" })).toBeVisible();
+  await expect(page.locator('#filters input[name="assignee"]')).toHaveValue("Operator");
+  await expect(versionCells).toHaveCount(1);
+  assert.equal(await page.evaluate(() => performance.timeOrigin), mineDocument);
+  await db.rows(`
+    INSERT INTO tracker_issues(project,source_id,title,description,version)
+    SELECT 'Workbench', 'PAGE-' || n, 'Pager fixture ' || n,
+           CASE WHEN n IN (2, 101) THEN repeat('A paragraph of evidence.' || chr(10) || chr(10), 75) ELSE '' END,
+           CASE WHEN n = 101 THEN repeat('0123456789abcdef', 4) ELSE 'v1' END
+    FROM generate_series(1, 101) AS n
+  `);
+  await page.goto(origin + "/?project=Workbench&q=Pager+fixture&sort=source");
+  const pager = page.locator(".table-wrap + .pager");
+  const pageButton = (name) => pager.getByRole("button", { name, exact: true });
+  const number = pager.getByRole("textbox", { name: "Page", exact: true });
+  async function verifyPage(n) {
+    await expect(topPager.getByRole("textbox", { name: "Page" })).toHaveValue(String(n));
+    await expect(number).toHaveValue(String(n));
+    await expect(page.locator("tbody tr").first()).toContainText("PAGE-" + ((n - 1) * 50 + 1) + " ·");
+    const query = new URL(page.url()).searchParams;
+    assert.equal(query.get("project"), "Workbench");
+    assert.equal(query.get("q"), "Pager fixture");
+    assert.equal(query.get("sort"), "source");
+  }
+  await verifyPage(1);
+  const picked = [1, 2, 3, 4, 5, 51, 52, 53, 54, 55];
+  const issueCheckbox = n => page.getByRole("checkbox", { name: "Select PAGE-" + n, exact: true });
+  for (const n of picked.slice(0, 5)) await issueCheckbox(n).check();
+  await topPager.getByRole("button", { name: "Next" }).click();
+  await verifyPage(2);
+  for (const n of picked.slice(5)) await issueCheckbox(n).check();
+  const beforeSelection = page.url();
+  await page.reload();
+  await bulk.getByRole("button", { name: "Show selected" }).click();
+  await expect(page.getByRole("heading", { name: "Selected issues" })).toBeVisible();
+  await expect(page.locator("tbody tr")).toHaveCount(10);
+  for (const n of picked) await expect(issueCheckbox(n)).toBeChecked();
+  await page.getByRole("link", { name: "Pager fixture 3", exact: true }).click();
+  await page.getByRole("link", { name: "Back to issues" }).click();
+  await expect(page.locator("tbody tr")).toHaveCount(10);
+  await issueCheckbox(51).uncheck();
+  await expect(page.locator("tbody tr")).toHaveCount(9);
+  await bulk.getByRole("button", { name: "Back to list" }).click();
+  await verifyPage(2);
+  assert.equal(page.url(), beforeSelection);
+  await expect(issueCheckbox(51)).not.toBeChecked();
+  await expect(issueCheckbox(52)).toBeChecked();
+  await bulk.getByRole("button", { name: "Show selected" }).click();
+  await expect(page.locator("tbody tr")).toHaveCount(9);
+  const selectionUrl = page.url();
+  const selectionDocument = await page.evaluate(() => performance.timeOrigin);
+  await clearSelection.click();
+  await verifyPage(2);
+  assert.equal(page.url(), beforeSelection);
+  await expect(bulk.locator("output")).toHaveText("0");
+  await issueCheckbox(51).check();
+  await bulk.getByRole("button", { name: "Show selected" }).click();
+  await expect(page.locator("tbody tr")).toHaveCount(1);
+  await issueCheckbox(51).uncheck();
+  await verifyPage(2);
+  assert.equal(page.url(), beforeSelection);
+  assert.equal(await page.evaluate(() => performance.timeOrigin), selectionDocument);
+  await page.goto(selectionUrl);
+  await verifyPage(2);
+  assert.equal(page.url(), beforeSelection);
+  await expect(bulk.getByRole("button", { name: "Show selected" })).toBeDisabled();
+  await topPager.getByRole("button", { name: "First" }).click();
+  await verifyPage(1);
+  const listTable = page.locator(".table-wrap table");
+  const heading = listTable.locator("thead");
+  for (const width of [390, 1440]) {
+    await page.setViewportSize({ width, height: 800 });
+    for (const name of ["First", "Previous", "Next", "Last"]) {
+      const button = pageButton(name);
+      await expect(button.locator("svg")).toBeVisible();
+      await expect(button).toHaveAttribute("title", name + " page");
+    }
+    await listTable.evaluate(el => window.scrollBy(0, el.getBoundingClientRect().top + 600));
+    await expect.poll(async () => Math.abs((await heading.boundingBox()).y)).toBeLessThan(2);
+    await listTable.evaluate(el => { el.parentElement.scrollLeft = el.scrollWidth; });
+    const lastHeader = heading.locator("th").last();
+    const lastCell = listTable.locator("tbody tr").first().locator("td").last();
+    assert(Math.abs((await lastHeader.boundingBox()).x - (await lastCell.boundingBox()).x) < 1);
+    await expect(lastHeader.getByRole("button")).toBeInViewport();
+    await lastHeader.getByRole("button").click({ trial: true });
+    await listTable.evaluate(el => { el.parentElement.scrollLeft = 0; });
+    await selectPage.check();
+    await expect(rowCheck).toBeChecked();
+    await selectPage.uncheck();
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await expect.poll(async () => (await heading.boundingBox()).y).toBeGreaterThan(10);
+  }
+  const descriptions = page.locator("details[data-issue]");
+  const firstSummary = descriptions.nth(0).locator("summary");
+  const secondSummary = descriptions.nth(1).locator("summary");
+  const markedRow = listTable.locator("tr.last-viewed");
+  function summaryLayout() {
+    return secondSummary.evaluate(summary => {
+      const row = summary.closest("tr");
+      const cell = summary.closest("td");
+      const origin = row.getBoundingClientRect();
+      const range = document.createRange();
+      const lines = [cell.querySelector(".key"), cell.querySelector("a"), summary].flatMap(el => {
+        range.selectNodeContents(el);
+        return Array.from(range.getClientRects(), rect => [rect.x - origin.x, rect.y - origin.y, rect.width]);
+      });
+      return { columns: Array.from(row.cells, td => td.getBoundingClientRect().width), lines };
+    });
+  }
+  await firstSummary.click();
+  await expect(markedRow.getByRole("link")).toHaveText("Pager fixture 1");
+  await expect(markedRow.getByRole("link")).toBeFocused();
+  await expect(markedRow.getByRole("link")).not.toHaveCSS("text-shadow", "none");
+  await page.keyboard.press("Tab");
+  await expect(firstSummary).toBeFocused();
+  for (const key of ["Enter", "Space"]) {
+    await firstSummary.press(key);
+    await expect(descriptions.first()).toHaveJSProperty("open", false);
+    await firstSummary.press(key);
+    await expect(descriptions.first()).toHaveJSProperty("open", true);
+    await expect(firstSummary).toBeFocused();
+    await page.locator("#" + await firstSummary.getAttribute("aria-controls")).getByRole("button", { name: "Close description" }).press(key);
+    await expect(descriptions.first()).toHaveJSProperty("open", false);
+    await expect(firstSummary).toBeFocused();
+    await expect(firstSummary).not.toHaveCSS("text-shadow", "none");
+    await firstSummary.press(key);
+    await expect(descriptions.first()).toHaveJSProperty("open", true);
+  }
+  const pendingDescription = Promise.withResolvers();
+  const detailUrl = origin + "/api/issues/" + await descriptions.nth(1).getAttribute("data-issue");
+  await page.route(detailUrl, async route => {
+    await pendingDescription.promise;
+    await route.continue();
+  }, { times: 1 });
+  for (const width of [390, 1440]) {
+    await page.setViewportSize({ width, height: 800 });
+    await expect(page.locator(".issue-preview")).toHaveCount(1);
+    const closedLayout = await summaryLayout();
+    await secondSummary.click();
+    await expect(markedRow.getByRole("link")).toHaveText("Pager fixture 2");
+    const id = await secondSummary.getAttribute("aria-controls");
+    const panel = page.locator("#" + id);
+    const loading = panel.getByRole("status");
+    if (width === 390) {
+      try {
+        await expect(loading).toBeVisible();
+        await expect(loading).toHaveText("Loading description…");
+        assert.equal(await loading.evaluate(el => getComputedStyle(el, "::before").animationName), "description-spin");
+        await secondSummary.click();
+        await expect(loading).toBeHidden();
+        await page.evaluate(trackLoading, { status: "#" + id + " .loading-indicator", content: "#" + id + " .prose p" });
+        await secondSummary.click();
+        await expect(loading).toBeVisible();
+      } finally {
+        pendingDescription.resolve();
+      }
+    }
+    await expect(panel.locator("p")).toHaveCount(75);
+    await expect(loading).toHaveCount(0);
+    if (width === 390) await checkLoading(page, true);
+    assert.deepEqual(await summaryLayout(), closedLayout, "Opening evidence changed the row layout at " + width);
+    await expect(listTable.getByText("Last viewed", { exact: true })).toHaveCount(0);
+    const close = panel.getByRole("button", { name: "Close description" });
+    const nextRow = descriptions.nth(2).locator("xpath=ancestor::tr");
+    const wantedTop = width === 390 ? 230 : 750;
+    await nextRow.evaluate((row, y) => window.scrollBy(0, row.getBoundingClientRect().top - y), wantedTop);
+    const beforeClose = (await nextRow.boundingBox()).y;
+    await expect(close).toBeInViewport();
+    await expect(secondSummary).not.toBeInViewport();
+    await close.evaluate((button) => {
+      button.addEventListener("click", () => {
+        const row = button.closest("tr").nextElementSibling;
+        window.closeRowSamples = [];
+        function sample() {
+          window.closeRowSamples.push(row.getBoundingClientRect().top);
+          if (button.getBoundingClientRect().height) requestAnimationFrame(sample);
+        }
+        requestAnimationFrame(sample);
+      }, { once: true });
+    });
+    await close.click();
+    await expect(markedRow.getByRole("link")).toBeFocused();
+    await expect(markedRow.getByRole("link")).not.toHaveCSS("text-shadow", "none");
+    await expect(secondSummary).toBeInViewport();
+    await expect(descriptions.nth(1)).toHaveJSProperty("open", false);
+    await expect(descriptions.nth(0)).toHaveJSProperty("open", true);
+    await expect(markedRow.getByRole("link")).toHaveText("Pager fixture 2");
+    const afterClose = (await nextRow.boundingBox()).y;
+    if (width === 390) {
+      assert(Math.abs(afterClose - beforeClose) < 2);
+      const samples = await page.evaluate(() => window.closeRowSamples);
+      assert(samples.every(y => Math.abs(y - beforeClose) < 2));
+      const naturalTop = await nextRow.evaluate(row => row.getBoundingClientRect().top + scrollY);
+      await page.setViewportSize({ width, height: Math.ceil(naturalTop + 240) });
+      await page.emulateMedia({ reducedMotion: "reduce" });
+      await secondSummary.click();
+      await expect(panel.locator("p").first()).toBeVisible();
+      await nextRow.evaluate((row, y) => window.scrollBy(0, row.getBoundingClientRect().top - y), naturalTop + 120);
+      await expect(close).toBeInViewport();
+      await close.evaluate(button => {
+        button.addEventListener("click", () => {
+          window.closedOnActivation = !document.querySelectorAll("details[data-issue]")[1].open;
+        }, { once: true });
+      });
+      await close.press("Enter");
+      assert(await page.evaluate(() => window.closedOnActivation));
+      assert.equal(await page.evaluate(() => scrollY), 0);
+      assert(Math.abs((await nextRow.boundingBox()).y - naturalTop) < 2);
+      await page.emulateMedia({ reducedMotion: "no-preference" });
+      await page.setViewportSize({ width, height: 800 });
+    } else {
+      assert(afterClose < beforeClose - 20);
+      assert.equal(await page.evaluate(() => scrollY), 0);
+      const samples = await page.evaluate(() => window.closeRowSamples);
+      assert(samples.filter(y => y > afterClose + 1 && y < beforeClose - 1).length >= 2);
+    }
+    const firstRow = listTable.locator("tbody tr").first();
+    await firstRow.evaluate(el => window.scrollBy(0, el.getBoundingClientRect().top - 180));
+    const before = (await firstRow.boundingBox()).y;
+    if (width === 390) await firstSummary.click();
+    else await page.locator("#" + await firstSummary.getAttribute("aria-controls")).getByRole("button").click();
+    await expect(markedRow.getByRole("link")).toHaveText("Pager fixture 1");
+    assert(Math.abs((await firstRow.boundingBox()).y - before) < 2);
+    await expect(markedRow).toHaveCount(1);
+    await firstSummary.click();
+  }
+  await firstSummary.click();
+  await number.focus();
+  await page.keyboard.press("Tab");
+  await expect(pageButton("Go")).toBeFocused();
+  await expect(pageButton("Go")).not.toHaveCSS("text-shadow", "none");
+  await expect(pageButton("First")).toBeDisabled();
+  await expect(pageButton("Previous")).toBeDisabled();
+  const columnBounds = () => heading.locator("th").evaluateAll(cells =>
+    cells.map(cell => {
+      const { x, width } = cell.getBoundingClientRect();
+      return [x, width];
+    }));
+  const firstPageColumns = await columnBounds();
+  const last = topPager.getByRole("button", { name: "Last", exact: true });
+  const pageStatus = page.locator(".page-loading");
+  const pageThree = url => url.pathname === "/api/issues" && url.searchParams.get("page") === "3";
+  const releasePage = Promise.withResolvers();
+  await page.route(pageThree, async route => {
+    await releasePage.promise;
+    await route.continue();
+  }, { times: 1 });
+  await last.scrollIntoViewIfNeeded();
+  const documentStart = await page.evaluate(() => performance.timeOrigin);
+  const oldScroll = await page.evaluate(() => scrollY);
+  try {
+    await last.click();
+    await expect(pageStatus).toBeInViewport();
+    await expect(pageStatus).toHaveText("Loading issues…");
+    assert.equal(await pageStatus.evaluate(el => getComputedStyle(el, "::before").animationName), "description-spin");
+    await verifyPage(1);
+    assert.equal(await page.evaluate(() => scrollY), oldScroll);
+  } finally {
+    releasePage.resolve();
+  }
+  await verifyPage(3);
+  assert.deepEqual(await columnBounds(), firstPageColumns);
+  const versionCell = listTable.locator("tbody tr").first().locator("td").last();
+  assert(await versionCell.evaluate(cell => cell.scrollWidth <= cell.clientWidth + 1));
+  await expect(pageStatus).toBeHidden();
+  await page.goBack();
+  await verifyPage(1);
+  await page.goForward();
+  await verifyPage(3);
+  assert.equal(await page.evaluate(() => performance.timeOrigin), documentStart);
+  const lastPanel = "#" + await firstSummary.getAttribute("aria-controls");
+  await page.evaluate(trackLoading, { status: lastPanel + " .loading-indicator", content: lastPanel + " .prose p" });
+  await firstSummary.click();
+  await checkLoading(page, true);
+  await listTable.getByRole("button", { name: "Close description" }).click();
+  await expect.poll(async () =>
+    Math.abs((await listTable.locator("tr.last-viewed").boundingBox()).y -
+      await heading.evaluate(el => el.getBoundingClientRect().bottom)),
+  ).toBeLessThan(2);
+  await expect(pageButton("Last")).toBeDisabled();
+  await expect(pageButton("Next")).toBeDisabled();
+  await page.route(url => url.pathname === "/api/issues" && url.searchParams.get("page") === "2",
+    route => route.fulfill({ status: 503, json: { error: "Page temporarily unavailable" } }), { times: 1 });
+  await page.evaluate(trackLoading, { status: ".page-loading", content: "#error", text: "Page temporarily unavailable" });
+  await pageButton("Previous").click();
+  await expect(page.locator("#error")).toHaveText("Page temporarily unavailable");
+  await expect(pageStatus).toBeHidden();
+  await checkLoading(page);
+  await verifyPage(3);
+  await page.evaluate(trackLoading, { status: ".page-loading", content: "tbody .finding > a", text: "Pager fixture 51" });
+  await pageButton("Previous").click();
+  await verifyPage(2);
+  await checkLoading(page);
+  async function expectGapAbovePager(previousRow) {
+    await expect.poll(async () => {
+      const box = await previousRow.boundingBox();
+      return Math.abs(box.y + box.height);
+    }).toBeLessThan(1);
+    assert((await topPager.boundingBox()).y > 1);
+  }
+  await expectGapAbovePager(page.locator("#filters"));
+  const slowStarted = Promise.withResolvers();
+  const slowLast = Promise.withResolvers();
+  const slowDone = Promise.withResolvers();
+  await page.route(pageThree, async route => {
+    slowStarted.resolve();
+    try {
+      const response = await route.fetch();
+      await slowLast.promise;
+      await route.fulfill({ response });
+    } finally {
+      slowDone.resolve();
+    }
+  }, { times: 1 });
+  await pageButton("Next").click();
+  try {
+    await slowStarted.promise;
+    await expect(pageStatus).toBeVisible();
+    await pageButton("First").click();
+    await verifyPage(1);
+  } finally {
+    slowLast.resolve();
+  }
+  await slowDone.promise;
+  await expect(pageStatus).toBeHidden();
+  await verifyPage(1);
+  await expect(number).toHaveAttribute("inputmode", "numeric");
+  await number.press("ArrowUp");
+  await expect(number).toHaveValue("1");
+  for (const invalid of ["0", "4", "1.5", "abc", "1e0", ""]) {
+    await number.fill(invalid);
+    await pageButton("Go").click();
+    assert.equal(await number.evaluate((el) => el.validity.valid), false);
+    assert.equal(new URL(page.url()).searchParams.get("page"), "1");
+  }
+  await page.setViewportSize({ width: 390, height: 800 });
+  await number.fill("3");
+  await pageButton("Go").click();
+  await verifyPage(3);
+  await expectGapAbovePager(bulk);
+  await expect(topPager.getByRole("button", { name: "Last", exact: true })).toBeInViewport();
+  await page.setViewportSize({ width: 1440, height: 800 });
+  const topNumber = topPager.getByRole("textbox", { name: "Page" });
+  await topNumber.fill("2");
+  await topNumber.press("Enter");
+  await verifyPage(2);
+  const listUrl = page.url();
+  const headerLogo = await page.locator("header .brand").elementHandle();
+  const headerSection = await page.locator('#nav [aria-current="page"]').elementHandle();
+  const documentRequests = [];
+  page.on("request", request => {
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) documentRequests.push(request.url());
+  });
+  for (const n of [80, 81]) {
+    const title = "Pager fixture " + n;
+    const issueLink = page.getByRole("link", { name: title, exact: true });
+    const cardUrl = new URL(await issueLink.getAttribute("href"), origin).href;
+    if (n === 80) {
+      const apiUrl = cardUrl.replace("/issues/", "/api/issues/");
+      await page.route(apiUrl, route => route.fulfill({ status: 503, json: { error: "Issue unavailable" } }), { times: 1 });
+      await issueLink.click();
+      await expect(page.locator("#error")).toHaveText("Issue unavailable");
+      assert.equal(page.url(), listUrl);
+      const release = Promise.withResolvers();
+      await page.route(apiUrl, async route => { await release.promise; await route.continue(); }, { times: 1 });
+      try {
+        await issueLink.click();
+        await expect(pageStatus).toBeVisible();
+        await expect(issueLink).toBeInViewport();
+      } finally { release.resolve(); }
+    } else await issueLink.press("Enter");
+    await expect(page.getByRole("heading", { name: title })).toBeFocused();
+    assert.equal(page.url(), cardUrl);
+    assert(await headerSection.evaluate(el => el.isConnected));
+    if (n === 80) {
+      const back = page.getByRole("link", { name: "Back to issues" });
+      const query = url => url.pathname === "/api/issues" && url.searchParams.get("page") === "2";
+      await page.route(query, route => route.fulfill({ status: 503, json: { error: "List unavailable" } }), { times: 1 });
+      await back.click();
+      await expect(page.locator("#error")).toHaveText("List unavailable");
+      await expect(page.getByRole("heading", { name: title })).toBeVisible();
+      assert.equal(page.url(), cardUrl);
+      await back.click();
+    } else {
+      await page.goBack();
+      await expect(issueLink).toBeFocused();
+      await page.goForward();
+      await expect(page.getByRole("heading", { name: title })).toBeFocused();
+      await page.goBack();
+    }
+    await expect(page).toHaveURL(listUrl);
+    const marked = page.locator("tbody tr.last-viewed");
+    await expect(marked).toHaveCount(1);
+    await expect(marked.getByRole("link")).toHaveText(title);
+    await expect(issueLink).toBeFocused();
+    await expect(issueLink).toHaveCSS("outline-style", "none");
+    await expect(issueLink).toBeInViewport();
+    await expect(marked.getByRole("checkbox")).not.toBeChecked();
+    await page.keyboard.press("Tab");
+    await expect(marked.locator("summary")).toBeFocused();
+    await expect(marked.locator("summary")).not.toHaveCSS("text-shadow", "none");
+    await expect(issueLink).toHaveCSS("text-shadow", "none");
+    await page.keyboard.press("Shift+Tab");
+    await expect(issueLink).toBeFocused();
+    await expect(issueLink).not.toHaveCSS("text-shadow", "none");
+  }
+  assert(await headerLogo.evaluate(el => el.isConnected));
+  assert(await headerSection.evaluate(el => el.isConnected));
+  assert.equal(await page.evaluate(() => performance.timeOrigin), documentStart);
+  assert.deepEqual(documentRequests, []);
+  await page.getByRole("link", { name: "Access", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Project share links" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Add project" })).toHaveCount(0);
+  await page.getByRole("button", { name: "Create link" }).click();
+  await page.getByLabel("Recipient").fill("Review");
+  await page.getByRole("button", { name: "Create", exact: true }).click();
+  await expect(page.getByLabel("URL")).toBeVisible();
+  const share = await page.getByLabel("URL").inputValue();
+  const guest = await browser.newContext({ hasTouch: true });
+  const reader = await guest.newPage();
+  await reader.goto(share);
+  await expect(reader.locator('#filters [name="component"] option')).toHaveText(["All", "Search"]);
+  await expect(reader.locator("#bulk")).toHaveCount(0);
+  const preview = reader.locator("details[data-issue]").first();
+  await preview.locator("summary").tap();
+  await expect(reader.locator(".last-viewed > .finding > a")).toBeFocused();
+  await expect(reader.locator(".issue-preview p code")).toHaveText("LoadFile");
+  const mobileProse = reader.locator(".issue-preview .prose");
+  const guestTable = reader.locator(".table-wrap");
+  for (const width of [640, 390, 320]) {
+    await reader.setViewportSize({ width, height: 850 });
+    await expect(mobileProse.locator("pre code")).toHaveText("first\nsecond\n");
+    const bounds = await guestTable.boundingBox();
+    for (const atEnd of [true, false]) {
+      await guestTable.evaluate((el, end) => { el.scrollLeft = end ? el.scrollWidth : 0; }, atEnd);
+      const box = await mobileProse.boundingBox();
+      assert(Math.abs(box.x - bounds.x) < 3 && box.width >= width - 16);
+      assert(box.x + box.width <= width);
+    }
+  }
+  await reader.locator(".issue-preview .close-description").tap();
+  await expect(mobileProse).toHaveCount(0);
+  await expect(reader.locator(".last-viewed > .finding > a")).toBeFocused();
+  await preview.locator("summary").click();
+  await expect(mobileProse.locator("p code")).toHaveText("LoadFile");
+  const referenceParagraph = mobileProse.getByText(referenceLine, { exact: true });
+  for (const width of [390, 641, 800, 1024, 1440]) {
+    await reader.setViewportSize({ width, height: 850 });
+    const { lines, fits } = await referenceParagraph.evaluate(paragraph => {
+      const range = document.createRange();
+      range.selectNodeContents(paragraph);
+      const lines = range.getClientRects().length;
+      paragraph.style.whiteSpace = "nowrap";
+      const naturalWidth = range.getBoundingClientRect().width;
+      paragraph.style.removeProperty("white-space");
+      const proseStyle = getComputedStyle(paragraph.parentElement);
+      const available = paragraph.closest(".table-wrap").clientWidth
+        - parseFloat(proseStyle.paddingLeft) - parseFloat(proseStyle.paddingRight);
+      return { lines, fits: naturalWidth <= available };
+    });
+    assert.equal(lines === 1, fits, "Use the available width for the reference line at " + width + "px");
+    if (width >= 800) assert.equal(lines, 1);
+    assert(await referenceParagraph.evaluate(p => p.scrollWidth <= p.clientWidth + 1));
+  }
+  await reader
+    .getByRole("link", { name: "Search skips the last result" })
+    .click();
+  await expect(reader.getByText("No activity yet.")).toBeVisible();
+  assert(!(await reader.getByText("Internal observation").count()));
+  const guestSearch =
+    origin + "/api/issues?" + new URLSearchParams({ q: "Internal" });
+  assert.equal((await guest.request.get(guestSearch)).status(), 200);
+  assert.equal((await (await guest.request.get(guestSearch)).json()).total, 0);
+  assert.equal(
+    (
+      await guest.request.post(issueURL.replace("/issues/", "/api/issues/"), {
+        headers: { Origin: origin },
+        data: { action: "claim" },
+      })
+    ).status(),
+    403,
+  );
+  await page.getByRole("button", { name: "Done" }).click();
+  await page.getByRole("button", { name: "Revoke" }).click();
+  await expect(page.getByRole("button", { name: "Revoke" })).toHaveCount(0);
+  assert.equal((await guest.request.get(origin + "/api/issues")).status(), 401);
+  await page.getByRole("link", { name: "My issues" }).click();
+  await expect(
+    page.getByRole("link", { name: "Search skips the last result" }),
+  ).toBeVisible();
+  await page.reload();
+  await expect(page.getByRole("heading", { name: "My issues" })).toBeVisible();
+  await page.getByRole("button", { name: "Sign out" }).click();
+  await expect(
+    page.getByRole("button", { name: "Sign in with a passkey" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Sign in with a passkey" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Issues", exact: true }),
+  ).toBeVisible();
+  if (process.env.FIXERBOARD_SCREENSHOT) {
+    if (process.env.FIXERBOARD_SCREENSHOT_REPORT) {
+      const report = await readFile(
+        process.env.FIXERBOARD_SCREENSHOT_REPORT,
+        "utf8",
+      );
+      const insert = await readFile(
+        new URL("../src/import-findings.sql", import.meta.url),
+        "utf8",
+      );
+      // Use prefix labels for arbitrary external reports in this disposable screenshot database.
+      const entries = parseReport(report, prefix => prefix);
+      await db.rows(insert, [JSON.stringify(entries)]);
+      await migrate(db);
+      const project = entries[0].project;
+      await page.goto(origin + "/?" + new URLSearchParams({ project, sort: "id" }));
+      await expect(page.locator("tbody tr")).toHaveCount(Math.min(50, entries.filter(e => e.project === project).length));
+    }
+    await page.screenshot({ path: process.env.FIXERBOARD_SCREENSHOT });
+  }
+  console.log(
+    "Passed: owner passkey registration, persistent login, claim, history, guest projection, revocation, logout and login",
+  );
+} finally {
+  await browser?.close();
+  web.closeAllConnections();
+  await new Promise((resolve) => web.close(resolve));
+  await db.close();
+}
