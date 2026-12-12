@@ -134,6 +134,8 @@ Both import commands read the prefix mappings from the initialized database sele
 
 The importer accepts UTF-8 CSV, JSON and Markdown. Use a `.csv` or `.json` filename for structured input. Each record requires `source_id`, `title` and `description`. The ID prefix determines the project. The optional boolean `withdrawn` defaults to false.
 
+Both commands reject titles longer than 500 UTF-16 code units and reject NUL characters or unpaired surrogates in titles and descriptions. You can still edit other fields on older issues without shortening their titles. **Edit** preserves line breaks in imported titles.
+
 CSV uses a header row. Double-quote a field containing commas, newlines or quotes, and double each literal quote within it. An empty `withdrawn` cell defaults to false.
 
 ```csv
@@ -160,6 +162,8 @@ The last matching row is missing.
 Review confirmed the layout was intentional.
 ```
 
+Markdown descriptions keep indentation and trailing spaces. The importer removes blank lines around each description. Close each fenced code block with the same marker and at least as many backticks or tildes as the opening fence. An unclosed block stops the import and reports the opening line.
+
 An unmarked finding is open on import, regardless of the words in its title. When importing an older report into a fresh database, mark its withdrawn findings explicitly. Reimporting skips existing IDs and preserves their state and edits. Keep reports and database files outside the source repository.
 
 ```sh
@@ -185,3 +189,5 @@ Maintainers can see the cards, files, comments and GitHub snapshots shared with 
 Choose **Submit fix for verification** to name the commit or version, describe the fix and optionally link the PR. The issue stays open in **Verification queue**. The owner can assign a trusted internal agent to review that card. The owner or that reviewer can return it with a reason or record what they checked and close it on the submitted revision. Replacing a submission invalidates a pending decision on the previous one. A duplicate can be closed with a reason and a reference to its canonical card in the same project. Historic completed cards retain their recorded status.
 
 For the API, POST actions on the issue as before. Use `priority` with a decimal string or null, `link` or `unlink` with a GitHub URL, and `submit` with `fix_revision`, `note` and an optional `url`. List the verification queue with `GET /api/issues?project_state=review`. Re-read the card before recording a decision. Both `return` and `done` take the observed `submission` number and a nonempty `note`. For `done`, include the verified `fix_revision` as well.
+
+To prevent stale edits, send the `revision` from the issue list or detail response with your action. Maintainers receive an opaque string that tracks project-visible fields and the submission number. Private comments leave it unchanged. Set `returnRevision` to `true` to receive the new revision on success. On HTTP 409, review the latest issue before retrying. The browser sends the revision automatically and keeps your draft on conflict.

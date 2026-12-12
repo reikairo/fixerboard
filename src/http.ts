@@ -9,7 +9,7 @@ import { type Database, type Row } from "./db.ts";
 import {
   batch,
   previewBatch,
-  change,
+  changeWithRevision,
   createIssue,
   detail,
   event,
@@ -231,7 +231,7 @@ export function server(db: Database, config: Config) {
               [actor.id],
             );
             check(account.length, "Maintainer access has been revoked", 403);
-            return change(q, actor, integer(match[1]), data);
+            return changeWithRevision(q, actor, integer(match[1]), data);
           }),
         );
       }
@@ -419,12 +419,7 @@ export function server(db: Database, config: Config) {
             }),
           );
         }
-        return send(await db.transaction(async q => {
-          const result = await change(q, member, id, d);
-          if (!d.returnRevision) return result;
-          const [row] = await q.rows("SELECT revision FROM tracker_issues WHERE id=$1", [id]);
-          return { ...result, revision: row.revision };
-        }));
+        return send(await db.transaction(q => changeWithRevision(q, member, id, d)));
       }
       if (path === "/api/iterations") {
         const project = str(d.project),

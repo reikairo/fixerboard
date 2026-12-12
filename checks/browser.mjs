@@ -209,6 +209,40 @@ async function checkSelectionEdits(owner, origin) {
   await page.close();
 }
 
+async function checkMaintainerTabs(context, origin, id) {
+  const first = await context.newPage(), second = await context.newPage();
+  const url = origin + "/issues/" + id;
+  const read = async () => (await (await context.request.get(origin + "/api/issues/" + id)).json()).issue;
+  const cell = tab => tab.locator('[data-inline="project_priority"]');
+  for (const tab of [first, second]) {
+    await tab.goto(url);
+    await cell(tab).getByRole("button").click();
+    await cell(tab).locator("input").fill(tab === first ? "17" : "23");
+  }
+  await cell(second).locator("input").press("Tab");
+  await expect(cell(second).getByRole("button")).toHaveText("23");
+  await cell(first).locator("input").press("Tab");
+  await expect(cell(first).getByRole("alert")).toContainText("issue has changed");
+  await expect(cell(first).locator("input")).toHaveValue("17");
+  assert.equal((await read()).project_priority, "23");
+  for (const tab of [first, second]) {
+    await tab.reload();
+    await tab.locator('[data-action="submit"]').click();
+    await tab.getByLabel("Commit or version").fill(tab === first ? "v1" : "v2");
+    await tab.getByLabel("What does this fix cover?").fill("Both paths");
+  }
+  await second.locator("dialog button.primary").click();
+  await expect(second.getByRole("button", { name: "Replace submission" })).toBeVisible();
+  await first.locator("dialog button.primary").click();
+  await expect(first.locator("dialog [role=alert]")).toContainText("issue has changed");
+  await expect(first.getByLabel("Commit or version")).toHaveValue("v1");
+  const saved = await read();
+  assert.equal(saved.fix_revision, "v2");
+  assert.equal(saved.submission, 1);
+  await first.close();
+  await second.close();
+}
+
 async function checkDraftAndImport(owner, origin, db) {
   const page = await owner.newPage();
   const project = "Workbench";
@@ -263,6 +297,28 @@ async function checkDraftAndImport(owner, origin, db) {
   await input.press("Tab");
   await expect(page.getByRole("button", { name: "Defer" })).toBeVisible();
   assert.equal((await detail()).issue.description, "Still typing");
+  const insert = await readFile(new URL("../src/import-findings.sql", import.meta.url), "utf8");
+  const code = parseReport("## WORK2-48. Indented code\n\n    example()", () => project);
+  const multiline = parseReport(JSON.stringify([
+    { source_id: "WORK2-49", title: "First line\r\nSecond line", description: "Example" },
+  ]), () => project, "json");
+  await db.rows(insert, [JSON.stringify([...code, ...multiline])]);
+  // Simulate a title imported before the limit was enforced.
+  await db.rows("INSERT INTO tracker_issues(project,source_id,title,description) VALUES($1,'WORK2-50',$2,'Body')",
+    [project, "Long ".repeat(102)]);
+  const rows = await db.rows("SELECT id,source_id,title FROM tracker_issues WHERE source_id IN ('WORK2-48','WORK2-49','WORK2-50')");
+  assert.equal(rows.length, 3);
+  for (const row of rows) {
+    await page.goto(origin + "/issues/" + row.id);
+    if (row.source_id === "WORK2-48") await expect(cell.locator("pre code")).toHaveText("example()");
+    await page.getByRole("button", { name: "Edit", exact: true }).click();
+    await dialog.getByLabel("Version", { exact: true }).fill("v4");
+    await dialog.locator("button.primary").click();
+    await expect(dialog).toHaveCount(0);
+    const { issue } = await (await owner.request.get(origin + "/api/issues/" + row.id)).json();
+    assert.equal(issue.version, "v4");
+    assert.equal(issue.title, row.title);
+  }
   await page.close();
 
   const originalFetch = globalThis.fetch;
@@ -1588,6 +1644,7 @@ try {
   await expect(
     manager.getByRole("button", { name: "Reopen", exact: true }),
   ).toBeVisible();
+  await checkMaintainerTabs(external, origin, secondId);
   await manager.goto(origin + "/access");
   await manager
     .getByRole("button", { name: "Revoke access", exact: true })

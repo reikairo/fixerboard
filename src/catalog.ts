@@ -20,19 +20,26 @@ function markdownRecords(markdown: string) {
   let current: Omit<Finding, "project"> | undefined;
   let body: string[] = [];
   let fence = "";
+  let fenceLine = 0;
   function finish() {
     if (!current) return;
-    current.description = body.join("\n").trim();
+    // Remove separator lines without changing indentation or Markdown hard breaks.
+    while (body.length && !body.at(-1)!.trim()) body.pop();
+    current.description = body.join("\n");
     records.push(current);
   }
-  for (const line of markdown.replace(/\r\n?/g, "\n").split("\n")) {
+  for (const [index, line] of markdown.replace(/\r\n?/g, "\n").split("\n").entries()) {
     const marker = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
     if (marker) {
-      if (!fence) fence = marker[1];
-      else if (marker[1].startsWith(fence) && marker[2].trim() === "") fence = "";
+      if (!fence) {
+        if (marker[1][0] !== "`" || !marker[2].includes("`")) {
+          fence = marker[1];
+          fenceLine = index + 1;
+        }
+      } else if (marker[1].startsWith(fence) && marker[2].trim() === "") fence = "";
     }
     if (fence || !line.startsWith("## ")) {
-      if (current) body.push(line);
+      if (current && (body.length || line.trim())) body.push(line);
       continue;
     }
     const match = /^## (?:(\[withdrawn\]) )?([A-Z][A-Z0-9]*-\d+)\. (\S.*)$/.exec(line);
@@ -42,6 +49,7 @@ function markdownRecords(markdown: string) {
     current = { source_id, title, description: "", withdrawn: Boolean(withdrawnMarker) };
     body = [];
   }
+  if (fence) throw new Error("Unclosed Markdown code fence on line " + fenceLine);
   finish();
   return records;
 }
@@ -89,6 +97,11 @@ export function parseReport(text: string, projectForPrefix: (prefix: string) => 
     seen.add(source_id);
     if (typeof title !== "string" || !title.trim()) throw new Error("Empty or invalid title: " + source_id);
     if (typeof description !== "string" || !description.trim()) throw new Error("Empty or invalid description: " + source_id);
+    for (const [field, value] of Object.entries({ title, description })) {
+      if (value.includes("\0")) throw new Error("NUL character in " + field + " of " + source_id);
+      if (/\p{Surrogate}/u.test(value)) throw new Error("Invalid Unicode in " + field + " of " + source_id);
+    }
+    if (title.length > 500) throw new Error("Title exceeds 500 characters: " + source_id);
     let withdrawn = record.withdrawn;
     if (format === "csv" && ["", "true", "false"].includes(withdrawn)) withdrawn = withdrawn === "true";
     if (withdrawn !== undefined && typeof withdrawn !== "boolean") throw new Error("Invalid withdrawn flag: " + source_id);

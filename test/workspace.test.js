@@ -4,6 +4,7 @@ import { generateKeyPairSync, sign, randomBytes } from "node:crypto";
 import { openDatabase, migrate } from "../src/db.ts";
 import {
   change,
+  changeWithRevision,
   createIssue,
   batch,
   detail,
@@ -22,10 +23,10 @@ const owner = { role: "owner", name: "Operator" },
   two = { role: "agent", name: "Beta" };
 const project = "Workbench",
   guest = { role: "guest", project };
-const create = (title) =>
+const create = (title, projectName = project) =>
   db.transaction((q) =>
     createIssue(q, one, {
-      project,
+      project: projectName,
       title,
       description: title + " details",
       component: "Renderer",
@@ -314,6 +315,35 @@ test("classification patches only supplied fields and rejects a stale batch atom
   const list = await listIssues(db, one, new URLSearchParams({ include: "description", q: first.title }));
   assert.equal(list.rows[0].description, first.description);
   assert.equal(list.rows[0].revision, updated.revision);
+});
+
+test("maintainer writes check the visible revision under lock and return its replacement", async () => {
+  const maint = { role: "maintainer", id: 123, name: "Project contributor", project: "Revision checks" };
+  await db.rows("INSERT INTO tracker_projects(name) VALUES($1)", [maint.project]);
+  const { id } = await create("Maintainer version check", maint.project);
+  const read = async () => (await detail(db, maint, id)).issue;
+  const write = (revision, data) => db.transaction(q =>
+    changeWithRevision(q, maint, id, { ...data, revision, returnRevision: true }));
+  const initial = await read();
+  assert.equal(typeof initial.revision, "string");
+  const list = await listIssues(db, maint, new URLSearchParams(), [id]);
+  assert.equal(list.rows[0].revision, initial.revision);
+  await act(owner, id, "comment", { body: "Private note", visible: false });
+  assert.equal((await read()).revision, initial.revision);
+  const saved = await write(initial.revision, { action: "priority", priority: "23.01" });
+  assert.notEqual(saved.revision, initial.revision);
+  assert.equal(saved.revision, (await read()).revision);
+  await assert.rejects(write(initial.revision, { action: "priority", priority: "17" }), { status: 409 });
+  const next = await write(saved.revision, { action: "setField", field: "bug_type", value: "Timeout" });
+  const proposal = { action: "submit", fix_revision: "v2", note: "Initial" };
+  const first = await write(next.revision, proposal);
+  const second = await write(first.revision, { ...proposal, note: "Revised explanation" });
+  assert.notEqual(first.revision, second.revision);
+  await assert.rejects(write(first.revision, { ...proposal, fix_revision: "v1" }), { status: 409 });
+  const current = await read();
+  assert.equal(current.submission, 2);
+  assert.equal(current.fix_revision, "v2");
+  assert.equal(current.project_priority, "23.01");
 });
 
 test("maintainer proposals keep original issue data and require independent, revision-bound verification", async () => {

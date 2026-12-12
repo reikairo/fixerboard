@@ -9,6 +9,14 @@ const summary =
 const collaboration = ",project_priority::text AS project_priority,project_state,project_contact,fix_revision,submission,resolution";
 const internal =
   ", verifier, revision, assignee, next_step, iteration_id, guest_visible, updated_at";
+// Only changes visible to the project should invalidate a maintainer's form.
+// The submission number distinguishes repeated submissions of the same commit.
+const projectRevision = `md5(jsonb_build_array(id,title,description,withdrawn,status,component,bug_type,
+  severity,version,project_priority::text,project_state,project_contact,fix_revision,submission,resolution)::text)`;
+function viewerFields(viewer: Viewer) {
+  if (viewer.role === "guest") return "";
+  return collaboration + (viewer.role === "maintainer" ? ", " + projectRevision + " AS revision" : internal);
+}
 export async function event(
   q: Query,
   id: number,
@@ -183,7 +191,7 @@ export async function listIssues(q: Query, v: Viewer, input: URLSearchParams, id
   const rows = await q.rows(
     prefix + "SELECT count(*) OVER() AS result_count," +
       summary +
-      (v.role === "guest" ? "" : collaboration) + (projectScoped(v) ? "" : internal) +
+      viewerFields(v) +
       (include === "description" ? ",description" : "") +
       source +
       " ORDER BY " +
@@ -206,7 +214,7 @@ export async function detail(q: Query, v: Viewer, id: number) {
     "SELECT " +
       summary +
       ",description" +
-      (v.role === "guest" ? "" : collaboration) + (guest ? "" : internal) +
+      viewerFields(v) +
       " FROM tracker_issues WHERE id=$1" +
       (guest ? " AND guest_visible AND project=$2" : ""),
     guest ? [id, v.project] : [id],
@@ -227,10 +235,14 @@ export async function detail(q: Query, v: Viewer, id: number) {
   const links = v.role === "guest" ? [] : await q.rows("SELECT url,note FROM tracker_issue_links WHERE issue_id=$1 ORDER BY url", [id]);
   return { issue, history, snapshots, links };
 }
+// Browsers normalize textarea line endings. Keep untouched imports byte-for-byte,
+// including older titles that exceed the current limit.
+function unchangedText(value: unknown, previous?: string) {
+  return previous !== undefined && typeof value === "string" &&
+    value.replace(/\r\n?/g, "\n") === previous.replace(/\r\n?/g, "\n");
+}
 function descriptionText(value: unknown, previous?: string): string {
-  // Browsers normalize textarea line endings. Keep an untouched import byte-for-byte.
-  if (previous !== undefined && typeof value === "string" &&
-      value.replace(/\r\n?/g, "\n") === previous.replace(/\r\n?/g, "\n")) return previous;
+  if (previous !== undefined && unchangedText(value, previous)) return previous;
   str(value, 200000);
   return value as string; // Indentation and trailing spaces are meaningful in Markdown.
 }
@@ -259,6 +271,13 @@ export async function createIssue(q: Query, m: Member, data: Row) {
   await event(q, issue.id, m.name, "created", "Issue created");
   return issue;
 }
+export async function changeWithRevision(q: Query, m: Member | Maintainer, id: number, d: Row) {
+  const result = await change(q, m, id, d);
+  if (!d.returnRevision) return result;
+  const version = m.role === "maintainer" ? projectRevision : "revision";
+  const [row] = await q.rows("SELECT " + version + " AS revision FROM tracker_issues WHERE id=$1", [id]);
+  return { ...result, revision: row.revision };
+}
 export async function change(q: Query, m: Member | Maintainer, id: number, d: Row) {
   if (d.action === "duplicate" && m.role !== "maintainer") {
     // Lock both rows in a stable order, then recheck the target in projectAction
@@ -271,13 +290,15 @@ export async function change(q: Query, m: Member | Maintainer, id: number, d: Ro
     );
   }
   const [old] = await q.rows(
-    "SELECT *, project_priority::text AS priority_before FROM tracker_issues WHERE id=$1" + (m.role === "maintainer" ? " AND guest_visible AND project=$2" : "") + " FOR UPDATE",
+    "SELECT *, project_priority::text AS priority_before" +
+      (m.role === "maintainer" ? ", " + projectRevision + " AS project_revision" : "") +
+      " FROM tracker_issues WHERE id=$1" + (m.role === "maintainer" ? " AND guest_visible AND project=$2" : "") + " FOR UPDATE",
     m.role === "maintainer" ? [id,m.project] : [id],
   );
   check(old, "Issue not found", 404);
-  if (m.role !== "maintainer" && d.revision !== undefined)
+  if (d.revision !== undefined)
     check(
-      Number(old.revision) === integer(d.revision),
+      m.role === "maintainer" ? d.revision === old.project_revision : Number(old.revision) === integer(d.revision),
       "This issue has changed. Refresh it and try again.",
       409,
     );
@@ -329,7 +350,7 @@ export async function change(q: Query, m: Member | Maintainer, id: number, d: Ro
   }
   if (d.action === "edit") {
     const next = {
-      title: str(d.title, 500),
+      title: unchangedText(d.title, old.title) ? old.title : str(d.title, 500),
       description: descriptionText(d.description, old.description),
       component: str(d.component ?? "", 120, false),
       version: str(d.version ?? "", 120, false),

@@ -216,7 +216,9 @@ async function issueEditor(issue = {}) {
   const newChoice = "\nnew";
   const fields =
     (creating ? select("project", "Project", projectOptions(), filter?.get("project")) : "") +
-    field("title", "Title", initial.title, "required maxlength=500") +
+    (initial.title && (/[\r\n]/.test(initial.title) || initial.title.length > 500)
+      ? area("title", "Title", initial.title)
+      : field("title", "Title", initial.title, "required maxlength=500")) +
     area("description", "Description and evidence", initial.description) +
     select("component", "Component", [
       ["", "None"], ...componentOptions(components, initial.component), [newChoice, "New component…"],

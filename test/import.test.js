@@ -15,6 +15,34 @@ test("duplicate or missing source identifiers abort parsing", () => {
   assert.throws(() => parse("No headings"), /No report entries/);
 });
 
+test("Markdown preserves indented code and requires matching closing fences", () => {
+  const body = "    first line\n    second line  ";
+  assert.equal(parse("## ENG-1. Code\r\n\r\n" + body + "\n\n")[0].description, body);
+  for (const marker of ["~~~", "```"]) {
+    const start = "## ENG-1. Code\n\n" + marker + marker[0] + "js\n" + marker + "\n";
+    const rest = "## ENG-2. Example\nText";
+    assert.throws(() => parse(start + rest), /Unclosed Markdown code fence on line 3/);
+    const rows = parse(start + rest + "\n" + marker + marker + "\n## ENG-3. Next\nBody");
+    assert.deepEqual(rows.map(row => row.source_id), ["ENG-1", "ENG-3"]);
+    assert.match(rows[0].description, /## ENG-2/);
+  }
+});
+
+test("all report formats reject NUL and oversized titles before insertion", () => {
+  const read = (text, format) => parseReport(text, () => "Example", format);
+  for (const [title, description, message] of [
+    ["A\0B", "Text", /NUL character in title of ENG-2/],
+    ["Title", "C\0D", /NUL character in description of ENG-2/],
+    ["a".repeat(501), "Text", /Title exceeds 500 characters: ENG-2/],
+  ]) {
+    assert.throws(() => read("## ENG-2. " + title + "\n" + description, "markdown"), message);
+    assert.throws(() => read("source_id,title,description\nENG-2," + title + "," + description, "csv"), message);
+    assert.throws(() => read(JSON.stringify([{ source_id: "ENG-2", title, description }]), "json"), message);
+  }
+  assert.equal(parse("## ENG-1. " + "a".repeat(500) + "\nText")[0].title.length, 500);
+  assert.throws(() => parse("## ENG-1. Title\n\ud800"), /Invalid Unicode/);
+});
+
 test("reimport preserves identity and later edits", async () => {
   const db = new PGlite();
   try {
