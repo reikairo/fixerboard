@@ -109,12 +109,14 @@ export async function similar(
 ) {
   const lexical = await q.rows(
     documents +
-      ` SELECT i.id,i.source_id,i.title,d.body AS fragment,d.key,
+      `, best AS (
+    SELECT DISTINCT ON (i.id) i.id,i.source_id,i.title,d.body AS fragment,d.key,
     ts_rank_cd(to_tsvector('simple',d.body),plainto_tsquery('simple',$2)) +
     CASE WHEN strpos(lower(d.body),lower($2))>0 OR lower(i.source_id)=lower($2) THEN 1 ELSE 0 END AS score
     FROM docs d JOIN tracker_issues i ON i.id=d.issue_id WHERE i.project=$1 AND
     (to_tsvector('simple',d.body) @@ plainto_tsquery('simple',$2) OR strpos(lower(d.body),lower($2))>0 OR lower(i.source_id)=lower($2))
-    ORDER BY score DESC,i.id,d.key LIMIT 100`,
+    ORDER BY i.id,score DESC,d.key
+    ) SELECT * FROM best ORDER BY score DESC,id LIMIT 100`,
     [project, query],
   );
   let semantic: typeof lexical = [];
@@ -123,11 +125,13 @@ export async function similar(
     const cosine = await cosineDistance(q, "$3");
     semantic = await q.rows(
       documents +
-        ` SELECT i.id,i.source_id,i.title,d.body AS fragment,d.key FROM docs d
+        `, best AS (
+      SELECT DISTINCT ON (i.id) i.id,i.source_id,i.title,d.body AS fragment,d.key,${cosine} AS distance
+      FROM docs d
       JOIN tracker_vectors v ON v.doc_key=d.key AND v.digest=md5(d.body) AND v.model=$2
-      JOIN tracker_issues i ON i.id=d.issue_id WHERE i.project=$1 ORDER BY ` +
-        cosine +
-        ",i.id,d.key LIMIT 100",
+      JOIN tracker_issues i ON i.id=d.issue_id WHERE i.project=$1
+      ORDER BY i.id,distance,d.key
+      ) SELECT * FROM best ORDER BY distance,id LIMIT 100`,
       [project, model, arr],
     );
   }
@@ -142,11 +146,8 @@ export async function similar(
     }
   >();
   for (const ranking of [lexical, semantic]) {
-    const seen = new Set<string>();
-    for (const row of ranking) {
+    for (const [index, row] of ranking.entries()) {
       const id = String(row.id);
-      if (seen.has(id)) continue;
-      seen.add(id);
       const hit = merged.get(id) ?? {
         id,
         source_id: row.source_id,
@@ -154,7 +155,7 @@ export async function similar(
         fragment: row.fragment,
         score: 0,
       };
-      hit.score += 1 / (60 + seen.size);
+      hit.score += 1 / (61 + index);
       merged.set(id, hit);
     }
   }

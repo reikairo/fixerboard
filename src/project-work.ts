@@ -69,6 +69,7 @@ export async function projectAction(
         409,
       );
       const question = data.action === "question";
+      if (!question && issue.project_state === "active" && issue.project_contact === actor.name) return null;
       const note = question ? str(data.note, 3000) : "";
       await q.rows(
         "UPDATE tracker_issues SET project_state=$2,project_contact=$3 WHERE id=$1",
@@ -80,6 +81,7 @@ export async function projectAction(
     }
     case "reviewer": {
       const who = str(data.name ?? "", 100, false);
+      if (issue.verifier === who) return null;
       await q.rows("UPDATE tracker_issues SET verifier=$2 WHERE id=$1", [
         id,
         who,

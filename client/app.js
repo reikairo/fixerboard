@@ -200,9 +200,15 @@ function suggestBugTypes(input, project) {
   input.addEventListener("focus", refresh);
   if (document.activeElement === input) void refresh();
 }
-async function issueEditor(initial = {}) {
+async function issueEditor(issue = {}) {
   const components = await api("components");
-  const creating = initial.id === undefined;
+  const creating = issue.id === undefined;
+  if (!creating) {
+    await finishInlineWrites();
+    if (current?.issue.id !== issue.id || viewRequest || app.querySelector(".inline-control")) return;
+  }
+  // Keep the form values and the revision they came from together until submission.
+  const initial = { ...issue };
   const newChoice = "\nnew";
   const fields =
     (creating ? select("project", "Project", projectOptions(), filter?.get("project")) : "") +
@@ -224,9 +230,9 @@ async function issueEditor(initial = {}) {
     async ({ newComponent, ...data }) => {
       if (data.component === newChoice) data.component = newComponent;
       if (creating) {
-        const issue = await api("issues", data);
-        await visit(new URL("/issues/" + issue.id, location.origin));
-      } else await mutate("edit", data);
+        const created = await api("issues", data);
+        await visit(new URL("/issues/" + created.id, location.origin));
+      } else await mutateIssue(initial, "edit", data);
     });
   suggestBugTypes(form.elements.bug_type, () => initial.project || form.elements.project.value);
   const picker = form.elements.namedItem("component");
@@ -475,9 +481,17 @@ function watchIndexCoverage(element, signal) {
   }
   void refresh();
 }
+async function finishInlineWrites() {
+  while (inlineWrites.size) await Promise.allSettled(inlineWrites);
+  const invalid = app.querySelector('.inline-control[aria-invalid="true"]');
+  if (invalid) {
+    invalid.focus();
+    throw new Error("Correct the unsaved field or press Escape to cancel it.");
+  }
+}
 async function fetchList(query, signal) {
   while (true) {
-    if (inlineWrites.size) await Promise.allSettled(inlineWrites);
+    await finishInlineWrites();
     const version = inlineVersion;
     const page = query.get("view") === "selected"
       ? await api("issues/selected?" + query, { ids: [...selection] }, signal)
@@ -487,6 +501,9 @@ async function fetchList(query, signal) {
     if (page.page <= last) return page;
     query.set("page", String(last));
   }
+}
+function componentsFor(catalog, project) {
+  return [...new Set(catalog.filter(row => !project || row.project === project).map(row => row.component))];
 }
 async function prepareList(target, state, signal) {
   let params = new URLSearchParams(state?.issueQuery ?? target.search);
@@ -506,10 +523,7 @@ async function prepareList(target, state, signal) {
   if (mine) params.set("assignee", me.name);
   if (iteration) params.set("iteration", iteration);
   const catalog = await api("components?group=project", undefined, signal);
-  function componentsFor(project) {
-    return [...new Set(catalog.filter((row) => !project || row.project === project).map((row) => row.component))];
-  }
-  const components = componentsFor(params.get("project"));
+  const components = componentsFor(catalog, params.get("project"));
   const invalidComponent = params.has("component") && !components.includes(params.get("component"));
   if (invalidComponent) {
     params.delete("component");
@@ -519,9 +533,9 @@ async function prepareList(target, state, signal) {
   const initialQuery = params.toString();
   const result = await fetchList(params, signal);
   if (invalidComponent || params.toString() !== initialQuery) target.search = params.toString();
-  return { params, key, result, componentsFor, components };
+  return { params, key, result, catalog, components };
 }
-function list({ params, key, result, componentsFor, components }) {
+function list({ params, key, result, catalog, components }) {
   filter = params;
   let lastPage = Math.max(1, Math.ceil(result.total / 50));
   function pageButton(label, iconPath) {
@@ -651,7 +665,10 @@ function list({ params, key, result, componentsFor, components }) {
   suggestBugTypes(pageForm.elements.bug_type, () => projectPicker.value);
   projectPicker.onchange = () => {
     const previous = componentPicker.value;
-    const names = componentsFor(projectPicker.value);
+    const names = componentsFor(catalog, projectPicker.value);
+    // Keep the applied filter visible even if its last matching issue was moved.
+    if (projectPicker.value === (params.get("project") || "") && params.get("component") &&
+        !names.includes(params.get("component"))) names.push(params.get("component"));
     componentPicker.replaceChildren(new Option("All", ""), ...names.map((name) => new Option(name, name)));
     if (names.includes(previous)) componentPicker.value = previous;
   };
@@ -825,7 +842,10 @@ function list({ params, key, result, componentsFor, components }) {
       const requested = query.toString();
       const next = await fetchList(query, controller.signal);
       if (controller.signal.aborted) return;
-      if (editRefresh && app.querySelector("[data-inline] .inline-control")) return;
+      if (app.querySelector("[data-inline] .inline-control")) {
+        if (fromHistory && location.href !== displayedUrl) history.replaceState(displayedState, "", displayedUrl);
+        return;
+      }
       const applied = query.toString();
       const href = path + (applied ? "?" + applied : "");
       const state = { issueQuery: applied };
@@ -894,10 +914,24 @@ function list({ params, key, result, componentsFor, components }) {
   const lifetime = new AbortController();
   const coverage = app.querySelector("#index-coverage");
   if (coverage) watchIndexCoverage(coverage, lifetime.signal);
+  let catalogRequest = 0;
   activeList = {
+    async refreshComponents() {
+      const request = ++catalogRequest;
+      try {
+        const next = await api("components?group=project", undefined, lifetime.signal);
+        if (request !== catalogRequest || lifetime.signal.aborted) return;
+        catalog = next;
+        projectPicker.onchange();
+      } catch (error) {
+        if (!lifetime.signal.aborted) notice(error);
+      }
+    },
     fieldEdited(field) {
+      if (field === "component") void this.refreshComponents();
       const sortKey = field === "project_priority" ? "priority" : field;
       const affectsRows = field === "assignee" || params.has(field) || params.has("q") ||
+        (field === "severity" && !params.get("sort")) ||
         sortOrder(params).some(key => [sortKey, "updated"].includes(key.replace(/^-/, "")));
       if (field && affectsRows) listDirty = true;
       if (listDirty && !pending && !viewRequest && !app.querySelector("[data-inline] .inline-control"))
@@ -1047,6 +1081,7 @@ function bindFields(root, rows) {
       }
     };
   }
+  return issues;
 }
 function saveInline(r, data) {
   if (r.revision == null) return api("issues/" + r.id, data);
@@ -1181,7 +1216,7 @@ function fieldEditFinished(cell, changed) {
   }).catch(notice);
 }
 function bindIssueRows(rows, signal) {
-  bindFields(app, rows);
+  const issues = bindFields(app, rows);
   app.querySelectorAll("input[data-id]").forEach(
     (c) =>
       (c.onchange = () => {
@@ -1262,10 +1297,13 @@ function bindIssueRows(rows, signal) {
         if (descriptionRequest) return;
         try {
           descriptionRequest = api("issues/" + el.dataset.issue, undefined, signal);
-          const r = await descriptionRequest;
+          const { issue } = await descriptionRequest;
           if (signal.aborted) return;
-          prose.innerHTML = issueValue(r.issue, "description");
-          bindFields(prose, [r.issue]);
+          // Both editors must share the row's write queue and observed revision.
+          const row = issues.get(el.dataset.issue);
+          row.description = issue.description;
+          prose.innerHTML = issueValue(row, "description");
+          bindFields(prose, [row]);
           el.dataset.loaded = "1";
         } catch (e) {
           if (!signal.aborted) notice(e);
@@ -1396,10 +1434,15 @@ async function visit(target, fromHistory = false) {
   if (pageStatus.hidden) pageStatus.textContent = issue ? "Loading issue…" : "Loading issues…";
   const hideLoading = showPageLoading();
   try {
-    if (issue && inlineWrites.size) await Promise.allSettled(inlineWrites);
+    await finishInlineWrites();
+    if (request.signal.aborted) return;
     const data = issue ? await api("issues/" + issue[1], undefined, request.signal)
       : await prepareList(target, state, request.signal);
     if (request.signal.aborted) return;
+    if (app.querySelector(".inline-control")) {
+      if (fromHistory) history.replaceState(displayedState, "", displayedUrl);
+      return;
+    }
     let nextState = state;
     if (!fromHistory && activeList && issue) {
       const link = app.querySelector('.finding > a[href="' + target.pathname + '"]');
@@ -1440,6 +1483,8 @@ window.addEventListener("pagehide", () => {
 });
 window.addEventListener("popstate", () => {
   if (!me) return;
+  if (dialog.open) dialog.close();
+  if (document.activeElement?.matches(".inline-control")) document.activeElement.blur();
   const target = new URL(location.href);
   if (activeList && isListUrl(target)) activeList.restore();
   else if (isListUrl(target) || /^\/issues\/\d+$/.test(target.pathname)) visit(target, true).catch(notice);
@@ -1732,10 +1777,9 @@ function projectList() {
     (rows || '<tr><td colspan="2">No projects yet.</td></tr>') +
     "</tbody></table></div>";
 }
-async function mutate(action, params = {}) {
-  const issue = current.issue;
+async function mutateIssue(issue, action, params = {}) {
   const id = issue.id;
-  await issueWrites.get(issue)?.catch(() => {});
+  if (current?.issue.id !== id) throw new Error("The issue is no longer open.");
   await api("issues/" + id, {
     action,
     ...params,
@@ -1766,6 +1810,7 @@ function bulkFieldDialog() {
         default: data = {action: "setField", field: key, value};
       }
       await api("batch", { ids, ...data });
+      if (key === "component") await activeList.refreshComponents();
       if (newName) iterations = await api("iterations");
       await activeList.restore();
     });
@@ -1799,6 +1844,14 @@ async function route(action) {
     dialog.close();
     return;
   }
+  // Bind callbacks to the issue that opened the dialog, including asynchronous uploads.
+  const issue = current?.issue;
+  if (key === "edit") return issueEditor(issue);
+  if (issue || activeList) {
+    await finishInlineWrites();
+    if (issue && (current?.issue.id !== issue.id || viewRequest)) return;
+  }
+  const mutate = (action, params) => mutateIssue(issue, action, params);
   if (key === "registerInvite") return passkey("register");
   if (key === "login" || key === "addKey")
     return passkey(key === "login" ? "login" : "register");
@@ -1816,7 +1869,6 @@ async function route(action) {
     return;
   }
   if (key === "new") return issueEditor();
-  if (key === "edit") return issueEditor(current.issue);
   if (key === "comment")
     return modal(
       "Comment",

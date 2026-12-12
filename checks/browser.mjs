@@ -8,6 +8,71 @@ import { chromium, expect } from "@playwright/test";
 import { openDatabase, migrate } from "../src/db.ts";
 import { server } from "../src/http.ts";
 
+async function checkIssueEdits(owner, origin) {
+  const page = await owner.newPage();
+  await page.goto(origin + "/?project=Workbench");
+  const dialog = page.getByRole("dialog");
+  const edit = page.getByRole("button", { name: "Edit", exact: true });
+  const titles = page.locator(".finding > a");
+  await expect(titles).toHaveText(["Index", "Combat"]);
+  await titles.first().click();
+  await page.getByRole("link", { name: /Back to issues/ }).click();
+  await titles.last().click();
+  await edit.click();
+  await dialog.getByLabel("Title", { exact: true }).fill("Draft for Combat");
+  await page.goBack();
+  await expect(titles).toHaveText(["Index", "Combat"]);
+  await expect(dialog).toHaveCount(0);
+  await page.goBack();
+  await expect(page.locator(".titlebar h1")).toHaveText("Index");
+  await expect(dialog).toHaveCount(0);
+
+  // Opening Edit triggers blur. Its full form must include the newly saved value.
+  const version = page.locator('[data-inline="version"]');
+  await version.getByRole("button").click();
+  await version.locator("input").fill("v3");
+  await edit.click();
+  await expect(dialog.getByLabel("Version")).toHaveValue("v3");
+  await dialog.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(version.getByRole("button")).toHaveText("v3");
+  await page.getByRole("link", { name: /Back to issues/ }).click();
+
+  const row = page.locator("tbody tr").filter({ has: page.getByRole("link", {name:"Combat", exact:true}) });
+  const component = row.locator('[data-inline="component"]');
+  const options = page.locator('#filters [name="component"] option');
+  await row.locator("summary").click();
+  const description = page.locator('.issue-preview [data-inline="description"]');
+  await expect(description).toBeVisible();
+  async function saveText(cell, value) {
+    await cell.getByRole("button").click();
+    await cell.locator(".inline-control").fill(value);
+    await cell.locator(".inline-control").press("Tab");
+    await expect(cell.getByRole("button")).toHaveText(value);
+  }
+  await saveText(component, "Rendering");
+  await expect(options).toHaveText(["All", "Index", "Rendering"]);
+  await saveText(description, "Edited preview");
+  await saveText(component, "Combat");
+  await expect(options).toHaveText(["All", "Combat", "Index"]);
+
+  const priority = row.locator(".priority-cell");
+  await priority.getByRole("button").click();
+  await priority.locator("input").fill("invalid");
+  await page.locator('[data-sort="title"]').click();
+  await expect(priority.getByRole("alert")).toHaveText("Enter a decimal priority");
+  await expect(priority.locator("input")).toHaveValue("invalid");
+  await expect(priority.locator("input")).toBeFocused();
+  await priority.locator("input").press("Escape");
+  assert.equal(new URL(page.url()).searchParams.has("sort"), false);
+  const severity = row.locator(".severity-cell");
+  await severity.getByRole("button").click();
+  await severity.locator("select").selectOption("3");
+  await severity.locator("select").press("Tab");
+  await expect(titles).toHaveText(["Combat", "Index"]);
+  await page.close();
+}
+
 // Measure the visible interval in the page, independently of Playwright polling.
 function trackLoading({ status, content, text }) {
   window.loadingSample = new Promise(resolve => {
@@ -138,6 +203,7 @@ try {
     });
     assert.equal(response.status(), 201);
   }
+  await checkIssueEdits(owner, origin);
   await page.getByRole("button", { name: "+ New issue" }).click();
   await page
     .getByLabel("Title", { exact: true })

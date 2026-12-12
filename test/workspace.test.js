@@ -445,15 +445,32 @@ test("bulk edits preserve other fields and apply maintainer permissions to every
   const ids = [a.id, b.id];
   const [account] = await db.rows("INSERT INTO tracker_maintainers(project,name) VALUES($1,'Batch maintainer') RETURNING id", [project]);
   const maintainer = { ...account, name:"Batch maintainer", project, role:"maintainer" };
-  await batch(db, one, {action:"setField", field:"component", value:"Delivery", ids});
+  const update = {action:"setField", field:"component", value:"Delivery", ids};
+  await act(one, a.id, "setField", {field:"component", value:"Delivery"});
+  const before = (await detail(db, owner, a.id)).issue.revision;
+  assert.deepEqual(await batch(db, one, update), {updated:1, unchanged:1});
+  assert.deepEqual(await batch(db, one, update), {updated:0, unchanged:2});
+  assert.equal((await detail(db, owner, a.id)).issue.revision, before);
   for (const issue of [a,b]) {
     const {issue: row} = await detail(db, one, issue.id);
     assert.equal(row.component,"Delivery");
     assert.equal(row.description, row.title + " details");
   }
   for (const priority of ["1.75","0",null]) {
-    await batch(db, maintainer, {action:"priority", priority, ids});
+    const request = {action:"priority", priority, ids};
+    assert.deepEqual(await batch(db, maintainer, request), {updated:2, unchanged:0});
+    assert.deepEqual(await batch(db, maintainer, request), {updated:0, unchanged:2});
     for (const id of ids) assert.equal((await detail(db,owner,id)).issue.project_priority, priority);
+  }
+  for (const patch of [
+    {action:"assign", assignee:"Alpha"}, {action:"reviewer", name:"Beta"},
+    {action:"iteration", project, newName:"Sprint"}, {action:"take"},
+    {action:"link", url:"https://github.com/example/example/issues/2"},
+    {action:"visibility", visible:false}, {action:"visibility", visible:true},
+  ]) {
+    const request = {...patch, ids};
+    assert.deepEqual(await batch(db, owner, request), {updated:2, unchanged:0});
+    assert.deepEqual(await batch(db, owner, request), {updated:0, unchanged:2});
   }
   await act(owner,b.id,"visibility",{visible:false});
   await assert.rejects(batch(db,maintainer,{action:"priority",priority:"5",ids}),{status:404});
@@ -481,4 +498,23 @@ test("bug types survive legacy edits, filter lists and only suggest values from 
   const {issue} = await detail(db, owner, id);
   await batch(db, one, {action:"classify", items:[{id, revision:issue.revision, bug_type:""}]});
   assert.equal((await detail(db, owner, id)).issue.bug_type, "");
+});
+
+test("similar issues rank once per issue before limiting text and vector matches", async () => {
+  const project = "Search ranking";
+  await db.rows("INSERT INTO tracker_projects(name) VALUES($1)", [project]);
+  const first = await createIssue(db, owner, {project, title:"Long discussion", description:"First"});
+  const second = await createIssue(db, owner, {project, title:"Short discussion", description:"Second"});
+  const comments = await db.rows(`INSERT INTO tracker_events(issue_id,actor,kind,body)
+    SELECT CASE WHEN n <= 100 THEN $1::bigint ELSE $2::bigint END,'Reader','comment','blueberry'
+    FROM generate_series(1,101) n RETURNING id,md5(body) AS digest`, [first.id, second.id]);
+  const expected = [String(first.id), String(second.id)];
+  const text = await similar(db, project, "blueberry");
+  assert.deepEqual(text.map(hit => hit.id), expected);
+  const embedding = [1, ...Array(2559).fill(0)];
+  const vectors = comments.map(row => ({key: "e:" + row.id + ":1", digest: row.digest, embedding}));
+  await saveVectors(db, vectors.slice(0, 100));
+  await saveVectors(db, vectors.slice(100));
+  const semantic = await similar(db, project, "unmatched keyword", embedding);
+  assert.deepEqual(semantic.map(hit => hit.id), expected);
 });

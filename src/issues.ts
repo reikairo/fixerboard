@@ -339,6 +339,7 @@ export async function change(q: Query, m: Member | Maintainer, id: number, d: Ro
   if (d.action === "visibility") {
     check(m.role === "owner", "Owner access required", 403);
     check(typeof d.visible === "boolean", "Specify visibility");
+    if (old.guest_visible === d.visible) return { ok: true };
     await q.rows("UPDATE tracker_issues SET guest_visible=$2 WHERE id=$1", [
       id,
       d.visible,
@@ -355,6 +356,7 @@ export async function change(q: Query, m: Member | Maintainer, id: number, d: Ro
   }
   if (d.action === "iteration") {
     const iteration = d.iteration === null ? null : integer(d.iteration);
+    if (old.iteration_id === iteration) return { ok: true };
     if (iteration !== null)
       check(
         (
@@ -404,6 +406,7 @@ export async function change(q: Query, m: Member | Maintainer, id: number, d: Ro
       check(m.role === "owner", "Owner access required", 403);
       check(!old.withdrawn && status !== "done", "Issue is closed", 409);
       assignee = str(d.assignee, 100);
+      if (old.assignee === assignee && status === "active") return { ok: true, status, assignee };
       status = "active";
       message = "Assigned to: " + assignee;
       break;
@@ -530,7 +533,12 @@ export async function batch(db: Database, m: Member | Maintainer, d: Row) {
       );
       update = { ...d, iteration: row.id };
     }
-    for (const id of ids) await change(q, m, id, update);
-    return { updated: ids.length };
+    let updated = 0;
+    for (const id of ids) {
+      const result = await change(q, m, id, update);
+      // A no-op returns ok without adding a history event or advancing the revision.
+      if (!result.ok) updated++;
+    }
+    return { updated, unchanged: ids.length - updated };
   });
 }
