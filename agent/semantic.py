@@ -11,7 +11,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parent
 MODEL = "Qwen/Qwen3-Embedding-4B-Q4_K_M"
-QUERY_PREFIX = "Instruct: Given an issue search query, retrieve issue reports that describe the corresponding problem.\nQuery: "
+QUERY_PREFIX = "Instruct: Retrieve matching issues.\nQuery: "
 # llama-server reserves one position in a 512-token context.
 MAX_INPUT_TOKENS = 511
 
