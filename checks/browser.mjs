@@ -128,7 +128,7 @@ try {
   await page.getByRole("link", { name: "Issues", exact: true }).click();
   const seed = await owner.request.post(origin + "/api/issues", {
     headers: { Origin: origin },
-    data: { project: "Example Engine", title: "Index sorting", description: "Sorting fixture", component: "Index", version: "v2" },
+    data: { project: "Example Engine", title: "Index sorting", description: "Sorting fixture", component: "Index", version: "v2", severity: 2 },
   });
   assert.equal(seed.status(), 201);
   for (const component of ["Index", "Combat"]) {
@@ -321,6 +321,13 @@ try {
   const headings = page.locator(".table-wrap thead");
   const priorityHeading = headings.getByRole("button", { name: "Sort by Project priority" });
   const gutters = new Map();
+  function fitsOnOneLine(element) {
+    const text = document.createRange();
+    text.selectNodeContents(element);
+    const [line, ...others] = text.getClientRects();
+    const cell = element.closest("td").getBoundingClientRect();
+    return line && !others.length && line.left >= cell.left && line.right <= cell.right;
+  }
   for (const width of [1440, 1220, 1210, 1140, 1000, 900, 899, 800, 768, 750, 700, 641, 640, 550, 500, 390, 320]) {
     await page.setViewportSize({ width, height: 940 });
     const layout = await priorityHeading.evaluate(button => {
@@ -357,6 +364,8 @@ try {
     });
     assert(layout.twoLines, "Project priority should occupy two lines at " + width);
     assert(layout.openFits, "Open must fit on one line inside its cell at " + width);
+    assert(await page.locator(".issue-table").getByText("Medium", {exact: true}).evaluate(fitsOnOneLine),
+      "Medium must fit on one line inside the editable cell at " + width);
     assert(layout.titleSpace + 0.5 >= layout.titleMinimum, "Title column narrower than 25 characters at " + width);
     if (width >= 700) {
       assert(layout.overflow <= 1, "Issue columns overflow at " + width);
@@ -965,6 +974,8 @@ try {
   const guestTable = reader.locator(".table-wrap");
   for (const width of [640, 390, 320]) {
     await reader.setViewportSize({ width, height: 850 });
+    assert(await guestTable.getByText("Medium", {exact: true}).evaluate(fitsOnOneLine),
+      "Medium must fit on one line inside the read-only cell at " + width);
     await expect(mobileProse.locator("pre code")).toHaveText("first\nsecond\n");
     const bounds = await guestTable.boundingBox();
     for (const atEnd of [true, false]) {

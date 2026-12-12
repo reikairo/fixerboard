@@ -358,6 +358,10 @@ tbody tr:last-child td {
   border-radius: 4px;
   font-size: 12px;
 }
+.severity-cell,
+.severity-cell .inline-value {
+  white-space: nowrap;
+}
 .badge.open {
   color: #9de4ee;
   background: #192c36;

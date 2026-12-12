@@ -965,7 +965,7 @@ function issueRows(rows) {
         '<button type="button" class="close-description">Close description</button></div></details></td><td>' +
         issueValue(r, "component") +
         "</td><td>" + issueValue(r, "bug_type") +
-        "</td><td>" +
+        '</td><td class="severity-cell">' +
         issueValue(r, "severity") +
         (collaborator() ? '</td><td class="priority-cell" data-issue="' + r.id + '">' + issueValue(r, "project_priority") : "") +
         '</td><td><span class="badge ' +
