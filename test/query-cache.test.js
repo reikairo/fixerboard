@@ -1,0 +1,45 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { queryCache, timing } from "../src/query-cache.ts";
+
+const viewer = { role: "owner", name: "Operator" };
+const embedding = [1, ...Array(2559).fill(0)];
+
+test("256 embeddings survive idle time and entry 257 evicts the least recently used", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: 0 });
+  let calls = 0;
+  const cache = queryCache(async () => { calls++; return embedding; });
+  for (let i = 0; i < 256; i++) await cache.get(viewer, String(i), timing());
+  t.mock.timers.tick(365 * 86400000);
+  await cache.get(viewer, "0", timing());
+  assert.equal(calls, 256);
+  await cache.get(viewer, "256", timing());
+  await cache.get(viewer, "0", timing());
+  assert.equal(calls, 257);
+  await cache.get(viewer, "1", timing());
+  assert.equal(calls, 258);
+  assert.deepEqual(cache.info(), { capacity: 256, entries: 256, pending: 0 });
+});
+
+test("a pending computation is shared within scope and failures can be retried", async () => {
+  let calls = 0;
+  const pending = Promise.withResolvers();
+  const cache = queryCache(async () => {
+    if (++calls === 1) return pending.promise;
+    if (calls === 2) return [NaN];
+    return embedding;
+  });
+  const a = timing(), b = timing();
+  const pair = [cache.get(viewer, "term", a), cache.get(viewer, "term", b)];
+  assert.equal(calls, 1);
+  assert.equal(b.cache, "shared");
+  pending.reject(new Error("Worker unavailable"));
+  assert((await Promise.allSettled(pair)).every(r => r.status === "rejected"));
+  await assert.rejects(cache.get(viewer, "term", timing()));
+  assert.equal(cache.info().entries, 0);
+  await cache.get(viewer, "term", timing());
+  await cache.get(viewer, "term", timing());
+  await cache.get({ role: "guest", project: "Example" }, "term", timing());
+  await cache.get(viewer, "Term", timing());
+  assert.equal(calls, 5);
+});

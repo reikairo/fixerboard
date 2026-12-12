@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { parseReport } from "../src/catalog.ts";
-import { randomBytes } from "node:crypto";
+import { generateKeyPairSync, randomBytes, sign } from "node:crypto";
+import { signedMessage } from "../src/machine.ts";
 import { chromium, expect } from "@playwright/test";
 import { openDatabase, migrate } from "../src/db.ts";
 import { server } from "../src/http.ts";
@@ -454,9 +455,13 @@ try {
   const apiOrigin = "http://127.0.0.1:" + web.address().port;
   const bootstrap = randomBytes(32).toString("hex");
   const embedding = [1, ...Array(2559).fill(0)];
+  const pair = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const machines = { test: pair.publicKey.export({ type: "spki", format: "pem" }) };
+  let encodes = 0;
   web.on(
     "request",
-    server(db, { origin, apiOrigin, owner: "Operator", bootstrap, encodeQuery: async () => embedding }).listeners(
+    server(db, { origin, apiOrigin, owner: "Operator", bootstrap, machines,
+      encodeQuery: async () => { encodes++; return embedding; } }).listeners(
       "request",
     )[0],
   );
@@ -467,6 +472,7 @@ try {
   assert.equal((await owner.request.get(origin + "/agent/api/issues")).status(), 403);
   assert.equal((await owner.request.get(apiOrigin + "/api/issues")).status(), 403);
   assert.equal((await owner.request.get(apiOrigin + "/agent/api/issues")).status(), 401);
+  assert.equal((await owner.request.get(origin + "/api/statistics")).status(), 401);
   const page = await owner.newPage();
   page.on("pageerror", (err) => console.error(err));
   const cdp = await owner.newCDPSession(page);
@@ -649,6 +655,7 @@ try {
   for (let docs = await backlog(db); docs.length; docs = await backlog(db))
     await saveVectors(db, docs.map(doc => ({ ...doc, embedding })));
   await expect(coverage).toBeHidden({ timeout: 12000 });
+  const initialEncodes = encodes;
   for (const value of ["semantic", "combined"]) {
     await mode.selectOption(value);
     await searchInput.fill("Different wording");
@@ -656,6 +663,32 @@ try {
     await expect.poll(() => new URL(page.url()).searchParams.get("mode")).toBe(value);
     await expect(page.locator("tbody tr").first()).toBeVisible();
   }
+  assert.equal(encodes, initialEncodes + 1);
+  const statsPage = await owner.newPage();
+  await statsPage.goto(origin + "/statistics");
+  await expect(statsPage.locator("#nav [aria-current]")).toHaveText("Statistics");
+  for (const range of ["1h", "7d", "30d", "24h"]) {
+    await statsPage.locator('[data-range="' + range + '"]').click();
+    await expect(statsPage.locator("#stats-body table tbody tr")).toHaveCount(3);
+    await expect(statsPage.locator("#stats-body svg")).toHaveCount(2);
+  }
+  await statsPage.setViewportSize({ width: 375, height: 800 });
+  assert(await statsPage.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await statsPage.close();
+  const path = "/agent/api/statistics?range=1h";
+  const seconds = String(Math.floor(Date.now() / 1000)), nonce = randomBytes(24).toString("base64url");
+  const signed = signedMessage(apiOrigin, "GET", path, "test", "Analyst", seconds, nonce, Buffer.alloc(0));
+  const agentStats = await owner.request.get(apiOrigin + path, { headers: {
+    "x-fb-device": "test", "x-fb-actor": Buffer.from("Analyst").toString("base64url"),
+    "x-fb-time": seconds, "x-fb-nonce": nonce,
+    "x-fb-signature": sign("sha256", signed, pair.privateKey).toString("base64url"),
+  } });
+  assert.equal(agentStats.status(), 200);
+  const stats = await agentStats.json();
+  assert.equal(stats.range, "1h");
+  assert.equal(stats.cache.capacity, 256);
+  assert(stats.modes.combined.hit >= 1);
+  assert(!JSON.stringify(stats).includes("Different wording"));
   await page.goto(origin + "/?project=Example+Engine");
   await page.getByLabel("Component", { exact: true }).focus();
   await page.keyboard.press("Tab");
@@ -1366,6 +1399,8 @@ try {
   const reader = await guest.newPage();
   await reader.goto(share);
   await expect(reader.locator('#filters [name="component"] option')).toHaveText(["All", "Index", "Search"]);
+  assert.equal((await guest.request.get(origin + "/api/statistics")).status(), 403);
+  await expect(reader.locator('a[href="/statistics"]')).toHaveCount(0);
   await reader.getByLabel("Select this page").check();
   await expect(reader.getByRole("button",{name:"Set field…"})).toHaveCount(0);
   await reader.getByRole("button",{name:"List IDs"}).click();
@@ -1487,6 +1522,8 @@ try {
   await expect(memberPage.locator("#identity")).toContainText(
     "External maintainer",
   );
+  assert.equal((await external.request.get(origin + "/api/statistics")).status(), 403);
+  await expect(memberPage.locator('a[href="/statistics"]')).toHaveCount(0);
   const post = (context, path, data) =>
     context.request.post(origin + "/api/" + path, {
       data,

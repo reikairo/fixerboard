@@ -126,6 +126,16 @@ python3 agent/semantic.py search 'Example Engine' 'A multiline field changes aft
 
 For an installation without the server-side indexer, run the incremental indexer after a bulk import. The search command also indexes pending changes before comparing candidates. For initial offline database administration add `--offline` before the subcommand. Match results are candidates for comparison. Creating, closing and linking issues remain explicit actions.
 
+## Search statistics
+
+Owners can open **Statistics** at `/statistics`. The page refreshes once a minute while visible. Signed agents can read the same data with `node agent/request.ts GET '/api/statistics?range=24h'`. Supported ranges are `1h`, `24h` (default), `7d` and `30d`. Guests and project maintainers cannot read statistics.
+
+Statistics count server searches with a nonempty query and calls to the similarity API. Each page or sort request counts separately. Timings cover the search handler, excluding network transit and rendering. Queue time measures waiting for the encoder. Model time includes the local worker round trip. SQL time includes database round trips. Shared wait is time spent waiting for another request to compute the same embedding. The stage columns average over all searches of that mode, including cache hits. The agent similarity API may supply a vector computed elsewhere.
+
+Minute aggregates persist in PostgreSQL for 30 days. Reports include the current minute. They contain no search text, vectors, account names or issue contents. Percentiles use a merged histogram with up to 5% bucket rounding above 20 ms. The index estimate uses fragments saved in the last 15 minutes. Host CPU and memory are system-wide. Model disk reads use the Linux cgroup v2 counters for `fixerboard-embeddings.service`. Missing counters appear as a dash.
+
+The server keeps the 256 most recently used query embeddings in memory with no time limit. Identical concurrent requests share one calculation. Cache keys distinguish the model, exact trimmed text and viewer scope (guests share a scope within their project). A restart clears the cache. Every search reruns the database query with the caller's current access and filters.
+
 ## Import and verification
 
 Create projects under **Projects**. A new database starts with an empty project list. Give the project a report prefix when creating it, or choose **Add report prefix** later. For example, assign `ENG` to Example Engine and `WORK2` to Workbench. Each prefix belongs to one project. Existing installations recover unambiguous prefixes from imported issue IDs. FixerBoard reserves `FB` for issues created on the board.

@@ -665,3 +665,40 @@ test("lexical similarity finds words in different fragments of the same report",
   assert.ok(hits[0].fragment.length <= 1000);
   assert.match(hits[0].fragment, /starlight.*telescope/s);
 });
+
+test("statistics combine active and persisted minutes, exclude query data, and expire after 30 days", async () => {
+  const { statistics } = await import("../src/statistics.ts");
+  let now = Date.now();
+  const instance = () => statistics(db, () => now);
+  const stats = instance();
+  await stats.search("semantic", async (q, t) => {
+    t.cache = "miss";
+    await q.rows("SELECT $1::text", ["private term"]);
+  });
+  stats.indexed(3);
+  stats.indexError();
+  await assert.rejects(stats.search("text", async () => { throw Error("private failure"); }));
+  await assert.rejects(stats.report("all"), { status: 400 });
+  assert.equal((await stats.report("1h")).searches.errors, 1);
+  now += 60000;
+  await stats.flush();
+  const restarted = instance();
+  await restarted.search("combined", async (_, t) => { t.cache = "hit"; });
+  const report = await restarted.report("24h");
+  assert.equal(report.modes.combined.hit, 1);
+  assert.equal(report.modes.semantic.miss, 1);
+  assert.equal(report.searches.count, 3);
+  assert.equal(report.searches.errors, 1);
+  assert.equal(report.series.reduce((sum, s) => sum + s.count, 0), 3);
+  assert.equal(report.index.indexed, 3);
+  assert.equal(report.index.errors, 1);
+  assert(!JSON.stringify(report).includes("private"));
+  assert(!JSON.stringify(await db.rows("SELECT * FROM tracker_statistics")).includes("private"));
+  await restarted.close();
+  now += 3600000;
+  assert.equal((await instance().report("1h")).searches.count, 0);
+  assert.equal((await instance().report("7d")).searches.count, 3);
+  now += 30 * 86400000;
+  await instance().flush();
+  assert.deepEqual(await db.rows("SELECT * FROM tracker_statistics"), []);
+});

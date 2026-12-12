@@ -103,3 +103,13 @@ CREATE TABLE IF NOT EXISTS tracker_issue_links (
   issue_id bigint NOT NULL REFERENCES tracker_issues,
   url text NOT NULL, note text NOT NULL, PRIMARY KEY(issue_id,url)
 );
+
+CREATE TABLE IF NOT EXISTS tracker_statistics (
+  minute integer NOT NULL,
+  sample_id uuid NOT NULL,
+  activity jsonb,
+  cpu_percent real,
+  memory_bytes bigint,
+  model_read_bytes bigint,
+  PRIMARY KEY(minute, sample_id)
+);

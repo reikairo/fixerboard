@@ -1,0 +1,232 @@
+import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { cpus, freemem, totalmem } from "node:os";
+import type { Query } from "./db.ts";
+import { check } from "./input.ts";
+import { indexCoverage, model } from "./search.ts";
+import { timing, type Timing } from "./query-cache.ts";
+
+const ranges = { "1h": [60, 1], "24h": [1440, 30], "7d": [10080, 180], "30d": [43200, 720] };
+const modes = ["text", "semantic", "combined"] as const;
+type Mode = typeof modes[number];
+function counters() {
+  return {
+    count: 0, errors: 0, maxMs: 0, totalMs: 0, sqlMs: 0, queueMs: 0, modelMs: 0, sharedMs: 0,
+    hit: 0, miss: 0, shared: 0, histogram: {} as Record<number, number>,
+  };
+}
+type Counts = ReturnType<typeof counters>;
+type Activity = {
+  searches: Partial<Record<Mode, Counts>>;
+  indexed: number;
+  indexErrors: number;
+};
+type Host = { cpu: number | null; memory: number; reads: number | null };
+type Sample = { minute: number; id: string; activity?: Activity; host?: Host };
+
+function merge(to: Counts, from: Counts) {
+  for (const key of ["count","errors","totalMs","sqlMs","modelMs","queueMs","sharedMs","hit","miss","shared"] as const)
+    to[key] += from[key];
+  to.maxMs = Math.max(to.maxMs, from.maxMs);
+  for (const [ms, n] of Object.entries(from.histogram))
+    to.histogram[+ms] = (to.histogram[+ms] || 0) + n;
+}
+function summary(c: Counts) {
+  function percentile(p: number) {
+    let rank = Math.ceil(c.count * p);
+    // Nonnegative integer keys are enumerated in ascending order.
+    for (const [ms, n] of Object.entries(c.histogram))
+      if ((rank -= n) <= 0) return Math.min(+ms, c.maxMs);
+    return null;
+  }
+  const mean = (total: number) => c.count ? Math.round(total / c.count) : null;
+  return {
+    count: c.count, errors: c.errors, p50Ms: percentile(.5), p95Ms: percentile(.95),
+    maxMs: c.count ? c.maxMs : null, meanMs: mean(c.totalMs),
+    queueMs: mean(c.queueMs), modelMs: mean(c.modelMs), sqlMs: mean(c.sqlMs),
+    sharedMs: mean(c.sharedMs), hit: c.hit, miss: c.miss, shared: c.shared,
+  };
+}
+function cpuTimes() {
+  let idle = 0, total = 0;
+  for (const { times } of cpus()) {
+    idle += times.idle;
+    total += times.idle + times.user + times.nice + times.sys + times.irq;
+  }
+  return { idle, total };
+}
+async function hostCounters() {
+  const read = (file: string) => readFile(file, "utf8").catch(() => "");
+  const [memory, io] = await Promise.all([
+    read("/proc/meminfo"), read("/sys/fs/cgroup/system.slice/fixerboard-embeddings.service/io.stat"),
+  ]);
+  const available = memory.match(/^MemAvailable:\s+(\d+)/m);
+  const bytes = [...io.matchAll(/\brbytes=(\d+)/g)];
+  return {
+    ...cpuTimes(), memory: totalmem() - (available ? Number(available[1]) * 1024 : freemem()),
+    reads: bytes.length ? bytes.reduce((n, m) => n + Number(m[1]), 0) : null,
+  };
+}
+
+export function statistics(db: Query, now = Date.now) {
+  const minute = () => Math.floor(now() / 60000);
+  const pending = new Map<number, Sample>();
+  let previous: Awaited<ReturnType<typeof hostCounters>> | undefined;
+  let latest: Host | undefined;
+  let timer: NodeJS.Timeout | undefined;
+  let flushing: Promise<void> | undefined;
+  function sample(at = minute()) {
+    let row = pending.get(at);
+    if (!row) {
+      row = { minute: at, id: randomUUID() };
+      pending.set(at, row);
+    }
+    return row;
+  }
+  function activity(): Activity {
+    return sample().activity ??= { searches: {}, indexed: 0, indexErrors: 0 };
+  }
+  async function search<T>(mode: string, run: (q: Query, t: Timing) => Promise<T>) {
+    const t = timing(), start = performance.now();
+    const q: Query = {
+      async rows(sql, args) {
+        const begin = performance.now();
+        try { return await db.rows(sql, args); }
+        finally { t.sqlMs += performance.now() - begin; }
+      },
+    };
+    let failed = false;
+    try { return await run(q, t); }
+    catch (error) { failed = true; throw error; }
+    finally {
+      const ms = Math.round(performance.now() - start);
+      const key = modes.includes(mode as Mode) ? mode as Mode : "text";
+      const c = activity().searches[key] ??= counters();
+      c.count++;
+      if (failed) c.errors++;
+      if (t.cache) c[t.cache]++;
+      c.totalMs += ms;
+      c.maxMs = Math.max(ms, c.maxMs);
+      for (const stage of ["sqlMs","modelMs","queueMs","sharedMs"] as const) c[stage] += t[stage];
+      // Sparse buckets, exact through 20 ms and within 5% above that.
+      const bin = ms <= 20 ? ms : Math.floor(1.05 ** Math.ceil(Math.log(ms) / Math.log(1.05)));
+      c.histogram[bin] = (c.histogram[bin] || 0) + 1;
+    }
+  }
+  async function persist(final: boolean) {
+    const cutoff = minute();
+    const batch = [...pending.values()].filter(s => final || s.minute < cutoff);
+    if (batch.length) {
+      // Use a stable ID on retries, and a new ID if the service restarts mid-minute.
+      await db.rows(`INSERT INTO tracker_statistics
+        SELECT minute,id,activity,(host->>'cpu')::real,(host->>'memory')::bigint,(host->>'reads')::bigint
+        FROM jsonb_to_recordset($1::text::jsonb) AS s(minute int,id uuid,activity jsonb,host jsonb)
+        ON CONFLICT DO NOTHING`, [JSON.stringify(batch)]);
+      for (const s of batch) pending.delete(s.minute);
+    }
+    await db.rows("DELETE FROM tracker_statistics WHERE minute <= $1", [cutoff - 43200]);
+  }
+  async function flush(final = false) {
+    while (flushing) await flushing.catch(() => {});
+    flushing = persist(final);
+    try { await flushing; } finally { flushing = undefined; }
+  }
+  let sampling: Promise<void> | undefined;
+  async function tick() {
+    const current = await hostCounters();
+    if (previous) {
+      const total = current.total - previous.total;
+      latest = {
+        cpu: total > 0 ? Math.max(0, Math.min(100, Math.round(100 * (1 - (current.idle - previous.idle) / total)))) : null,
+        memory: current.memory,
+        reads: current.reads !== null && previous.reads !== null && current.reads >= previous.reads
+          ? current.reads - previous.reads : null,
+      };
+      sample(minute() - 1).host = latest;
+    }
+    previous = current;
+    // Bound memory even during prolonged database outages.
+    for (const at of pending.keys()) if (at < minute() - 1440) pending.delete(at);
+    await flush();
+  }
+  async function report(range: string) {
+    check(Object.hasOwn(ranges, range), "Choose 1h, 24h, 7d or 30d");
+    const [span, step] = ranges[range as keyof typeof ranges];
+    const end = minute(), start = end - span + 1;
+    const groups = Array.from({ length: span / step }, (_, i) => ({
+      at: (start + i * step) * 60000, counts: counters(), indexed: 0, indexErrors: 0,
+      cpuPercent: null as number | null, memoryBytes: null as number | null, modelReadBytes: null as number | null,
+    }));
+    const totals = counters(), byMode = { text: counters(), semantic: counters(), combined: counters() };
+    let indexed = 0, indexErrors = 0, recent = 0;
+    function add(at: number, activity: Activity) {
+      const group = groups[Math.floor((at - start) / step)];
+      indexed += activity.indexed;
+      indexErrors += activity.indexErrors;
+      group.indexed += activity.indexed;
+      group.indexErrors += activity.indexErrors;
+      if (at > end - 15) recent += activity.indexed;
+      for (const mode of modes) {
+        const c = activity.searches[mode];
+        if (c) {
+          merge(group.counts, c);
+          merge(byMode[mode], c);
+          merge(totals, c);
+        }
+      }
+    }
+    // Exclude this process's unflushed samples even if a flush commits during the read.
+    const local = [...pending.values()].filter(s => s.minute >= start && s.minute <= end);
+    for (const s of local) if (s.activity) add(s.minute, s.activity);
+    const rows = await db.rows(`SELECT (minute-$1::int)/$2::int AS bucket,
+      round(avg(cpu_percent))::int AS cpu, avg(memory_bytes)::float8 AS memory,
+      sum(model_read_bytes)::float8 AS reads,
+      jsonb_agg(jsonb_build_array(minute,activity)) FILTER (WHERE activity IS NOT NULL) AS samples
+      FROM tracker_statistics WHERE minute BETWEEN $1 AND $3
+      AND sample_id NOT IN (SELECT value::uuid FROM jsonb_array_elements_text($4::text::jsonb))
+      GROUP BY 1`, [start, step, end, JSON.stringify(local.map(s => s.id))]);
+    for (const row of rows) {
+      const group = groups[row.bucket];
+      group.cpuPercent = row.cpu;
+      group.memoryBytes = row.memory;
+      group.modelReadBytes = row.reads;
+      for (const [at, data] of row.samples ?? []) add(at, data);
+    }
+    const coverage = await indexCoverage(db, { role: "owner", name: "" });
+    const [size] = await db.rows(`SELECT pg_database_size(current_database())::float8 AS database,
+      pg_total_relation_size('tracker_vectors')::float8 AS vectors`);
+    const waiting = coverage.total - coverage.indexed;
+    const rate = recent / 15;
+    return {
+      range, bucketMinutes: step, generatedAt: now(),
+      searches: summary(totals),
+      modes: Object.fromEntries(modes.map(mode => [mode, summary(byMode[mode])])),
+      index: { model, ready: coverage.indexed, total: coverage.total, waiting, indexed, errors: indexErrors,
+        perMinute: rate, etaMinutes: !waiting ? 0 : rate ? Math.ceil(waiting / rate) : null },
+      server: { cpuPercent: latest?.cpu ?? null, cpuCount: cpus().length, memoryBytes: latest?.memory ?? (await hostCounters()).memory,
+        totalMemoryBytes: totalmem(), modelReadBytes: latest?.reads ?? null, databaseBytes: size.database, vectorBytes: size.vectors },
+      series: groups.map(({ counts, ...info }) => ({ ...info, ...summary(counts) })),
+    };
+  }
+  return {
+    search, report, flush,
+    indexed(count: number) { if (count) activity().indexed += count; },
+    indexError() { activity().indexErrors++; },
+    start() {
+      const update = () => {
+        if (sampling) return;
+        sampling = tick().catch(() => console.error("Statistics sampling failed. Retrying next minute."))
+          .finally(() => { sampling = undefined; });
+      };
+      void update();
+      timer = setInterval(update, 60000);
+      timer.unref();
+    },
+    async close() {
+      clearInterval(timer);
+      await sampling;
+      await flush(true);
+    },
+  };
+}
+export type Statistics = ReturnType<typeof statistics>;

@@ -5,6 +5,8 @@ import {
 } from "node:http";
 import { readFile } from "node:fs/promises";
 import { authService, cookie } from "./auth.ts";
+import { statistics, type Statistics } from "./statistics.ts";
+import { queryCache, type EncodeQuery } from "./query-cache.ts";
 import { type Database, type Row } from "./db.ts";
 import {
   batch,
@@ -70,7 +72,8 @@ export type Config = {
   owner: string;
   bootstrap: string;
   machines?: Machines;
-  encodeQuery?: (term: string) => Promise<number[]>;
+  encodeQuery?: EncodeQuery;
+  stats?: Statistics;
 };
 const htmlAsset = { file: "index.html", mime: "text/html; charset=utf-8" };
 const staticAssets = new Map([
@@ -80,6 +83,13 @@ const staticAssets = new Map([
 ]);
 
 export function server(db: Database, config: Config) {
+  const stats = config.stats ?? statistics(db);
+  const cache = config.encodeQuery ? queryCache(config.encodeQuery) : null;
+  function search(viewer: Viewer, params: URLSearchParams, ids?: number[]) {
+    if (!params.get("q")) return listIssues(db, viewer, params, ids);
+    return stats.search(params.get("mode") || "text", (q, t) =>
+      listIssues(q, viewer, params, ids, cache ? term => cache.get(viewer, term, t) : undefined));
+  }
   const agentOrigin = config.apiOrigin ?? config.origin;
   const auth = authService(db, config.origin, config.owner, config.bootstrap);
   const apiBase = "/api/";
@@ -120,7 +130,7 @@ export function server(db: Database, config: Config) {
       if (!agentOnly && get) {
         const staticAsset = staticAssets.get(path);
         const shell =
-          ["/", "/access", "/share", "/invite"].includes(path) ||
+          ["/", "/access", "/share", "/invite", "/statistics"].includes(path) ||
           /^\/(issues|iterations)\/\d+$/.test(path);
         const asset = staticAsset ?? (shell ? htmlAsset : undefined);
         if (asset) {
@@ -171,6 +181,10 @@ export function server(db: Database, config: Config) {
         return send({ project: share.project });
       }
       check(v, "Sign in required", 401);
+      if (path === "/api/statistics" && get) {
+        check(v.role === "owner" || v.role === "agent", "Team access required", 403);
+        return send({ ...await stats.report(url.searchParams.get("range") ?? "24h"), cache: cache?.info() ?? null });
+      }
       if (path === "/api/me" && get) return send(config.encodeQuery ? { ...v, semanticSearch: true } : v);
       if (path === "/api/search/coverage" && get && config.encodeQuery) return send(await indexCoverage(db, v));
       if (path === "/api/projects" && get)
@@ -182,7 +196,7 @@ export function server(db: Database, config: Config) {
       if (get && (path === "/api/components" || path === "/api/bug-types"))
         return send(await listFieldValues(db, v, path === "/api/components" ? "component" : "bug_type", url.searchParams.get("group") === "project"));
       if (path === "/api/issues" && get)
-        return send(await listIssues(db, v, url.searchParams, undefined, config.encodeQuery));
+        return send(await search(v, url.searchParams));
       const match = /^\/api\/issues\/(\d+)$/.exec(path);
       if (match && get) return send(await detail(db, v, integer(match[1])));
       const file = /^\/api\/files\/(\d+)$/.exec(path);
@@ -211,7 +225,7 @@ export function server(db: Database, config: Config) {
       if (path === "/api/issues/selected" && post) {
         const { ids } = body(req, raw);
         check(Array.isArray(ids), "Expected selected issue IDs");
-        return send(await listIssues(db, v, url.searchParams, ids.map((id: unknown) => integer(id)), config.encodeQuery));
+        return send(await search(v, url.searchParams, ids.map((id: unknown) => integer(id))));
       }
       if (path === "/api/batch/preview" && post) {
         check(v.role !== "guest", "Read-only access", 403);
@@ -268,13 +282,19 @@ export function server(db: Database, config: Config) {
       const d = body(req, raw);
       if (path === "/api/embeddings" && agentOnly) {
         check(d.model === model, "Embedding model does not match");
-        return send(await db.transaction((q) => saveVectors(q, d.items)));
+        const result = await db.transaction((q) => saveVectors(q, d.items)).catch(error => {
+          stats.indexError();
+          throw error;
+        });
+        stats.indexed(result.updated);
+        return send(result);
       }
       if (path === "/api/similar") {
         if (d.embedding !== undefined)
           check(d.model === model, "Embedding model does not match");
         return send(
-          await similar(db, str(d.project), str(d.query, 2000), d.embedding),
+          await stats.search(d.embedding === undefined ? "text" : "combined",
+            q => similar(q, str(d.project), str(d.query, 2000), d.embedding)),
         );
       }
       if (path === "/api/issues")

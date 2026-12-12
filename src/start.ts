@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { openDatabase, migrate } from "./db.ts";
 import { server } from "./http.ts";
 import { semanticService } from "./encoder.ts";
+import { statistics } from "./statistics.ts";
 
 function configuredOrigin(value: string): string {
   const url = new URL(value);
@@ -28,10 +29,12 @@ const config = {
 };
 const db = await openDatabase();
 await migrate(db);
+const stats = statistics(db);
+stats.start();
 const semantic = process.env.FIXERBOARD_EMBEDDING_SOCKET
-  ? semanticService(db, process.env.FIXERBOARD_PYTHON || "python3", process.env.FIXERBOARD_EMBEDDING_SOCKET)
+  ? semanticService(db, process.env.FIXERBOARD_PYTHON || "python3", process.env.FIXERBOARD_EMBEDDING_SOCKET, stats)
   : undefined;
-const web = server(db, { ...config, encodeQuery: semantic?.encodeQuery });
+const web = server(db, { ...config, stats, encodeQuery: semantic?.encodeQuery });
 const port = Number(process.env.PORT || 3040);
 web.listen(port, "127.0.0.1", () =>
   console.log("FixerBoard: " + origin),
@@ -39,6 +42,7 @@ web.listen(port, "127.0.0.1", () =>
 async function stop() {
   semantic?.close();
   await new Promise<void>((resolve) => web.close(() => resolve()));
+  await stats.close().catch(() => console.error("Could not flush final statistics."));
   await db.close();
 }
 process.once("SIGTERM", () => void stop());

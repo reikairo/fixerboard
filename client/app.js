@@ -297,7 +297,7 @@ function nav(active = "", listTitle = "", total) {
       ["team", "/?view=team", "Team"],
     );
   }
-  if (me.role === "owner") sections.push(["projects", "/?view=projects", "Projects"], ["access", "/access", "Access"]);
+  if (me.role === "owner") sections.push(["projects", "/?view=projects", "Projects"], ["statistics", "/statistics", "Statistics"], ["access", "/access", "Access"]);
 
   navBar.innerHTML = sections
     .map(([key, href, label]) => {
@@ -392,6 +392,7 @@ async function load() {
     throw e;
   }
   selection = new Set(saved(selections(), []));
+  if (location.pathname === "/statistics") return me.role === "owner" ? statisticsPage() : location.replace("/");
   nav();
   projects = await api("projects");
   if (authorized()) iterations = await api("iterations");
