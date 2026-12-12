@@ -114,6 +114,27 @@ test("batch assignment is atomic, and private comments are absent from guest sea
   }
 });
 
+test("pgvector converts the query once for issue lists and similarity search", async () => {
+  const embedding = [1, ...Array(2559).fill(0)];
+  const seen = [];
+  const query = {
+    async rows(sql, args, stage) {
+      if (stage === "vectorSupport") return [{ available: true }];
+      if (stage === "rankedPage" || stage === "nearest") {
+        const param = args.findIndex(arg => typeof arg === "string" && arg.startsWith("{")) + 1;
+        assert(param > 0);
+        assert(sql.includes(`v.embedding::vector <=> (SELECT ($${param}::text::real[])::vector)`));
+        seen.push(stage);
+      }
+      return [];
+    },
+  };
+  await listIssues(query, guest, new URLSearchParams({ mode: "combined", q: "sample" }),
+    [1], async () => embedding);
+  await similar(query, project, "sample", embedding);
+  assert.deepEqual(seen, ["rankedPage", "nearest"]);
+});
+
 test("hybrid search includes closed issues and drops embeddings of superseded content", async () => {
   const { id } = await create("Picker colours");
   await act(one, id, "claim");

@@ -16,8 +16,10 @@ async function cosineDistance(q: Query, ref: string) {
   const [extension] = await q.rows(
     "SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname='vector') AS available", [], "vectorSupport",
   );
+  // An uncorrelated subquery makes PostgreSQL parse the query vector once,
+  // even when the distance expression runs for every matching fragment.
   return extension.available
-    ? `(v.embedding::vector <=> (${ref}::text::real[])::vector)`
+    ? `(v.embedding::vector <=> (SELECT (${ref}::text::real[])::vector))`
     : `(SELECT -sum(x::float8*y)/nullif(sqrt(sum(x::float8*x)*sum(y::float8*y)),0) FROM unnest(v.embedding,${ref}::text::real[]) AS dims(x,y))`;
 }
 
