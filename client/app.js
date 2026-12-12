@@ -637,7 +637,7 @@ function list({ params, key, result, componentsFor, components }) {
         (collaborator() ? btn("Set field…", "bulkField") : "") +
         btn("Clear selection", "clear") + "</fieldset>" +
     pagination("above") +
-    '</div><div id="selection-report" role="status" hidden></div><div class="table-wrap"><table><thead>' +
+    '</div><div id="selection-report" role="status" hidden></div><div class="table-wrap"><table class="issue-table"><thead>' +
     head +
     "</thead><tbody>" +
     issueRows(result.rows) +

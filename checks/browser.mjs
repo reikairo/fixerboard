@@ -320,8 +320,8 @@ try {
   const filterPicker = page.locator("#filters").getByLabel("Component", { exact: true });
   const headings = page.locator(".table-wrap thead");
   const priorityHeading = headings.getByRole("button", { name: "Sort by Project priority" });
-  const gutters = [];
-  for (const width of [1440, 1140, 1000, 900, 390]) {
+  const gutters = new Map();
+  for (const width of [1440, 1140, 1000, 900, 899, 800, 768, 750, 641, 640, 550, 500, 390]) {
     await page.setViewportSize({ width, height: 940 });
     const layout = await priorityHeading.evaluate(button => {
       const wordBounds = Array.from(button.childNodes)
@@ -335,6 +335,7 @@ try {
       return {
         twoLines: wordBounds.length === 2 && wordBounds[1].top >= wordBounds[0].bottom,
         gutter: wrap.getBoundingClientRect().left,
+        tableWidth: wrap.scrollWidth,
         overflow: wrap.scrollWidth - wrap.clientWidth,
         clippedHeadings: Array.from(button.closest("tr").cells)
           .filter(cell => cell.scrollWidth > cell.clientWidth + 1)
@@ -342,14 +343,15 @@ try {
       };
     });
     assert(layout.twoLines, "Project priority should occupy two lines at " + width);
-    if (width >= 900) {
+    if (width >= 500) {
       assert(layout.overflow <= 1, "Issue columns overflow at " + width);
       assert.deepEqual(layout.clippedHeadings, [], "Clipped issue headings at " + width);
     }
-    gutters.push(layout.gutter);
+    if (width === 390) assert(layout.tableWidth <= 505, "Compact columns should fit within 505 px");
+    gutters.set(width, layout.gutter);
   }
-  assert(gutters[0] > gutters[1] && gutters[1] > gutters[2], "List gutters shrink before the table overflows");
-  assert(gutters[2] <= 5 && gutters[4] <= 5);
+  assert(gutters.get(1440) > gutters.get(1140) && gutters.get(1140) > gutters.get(1000), "List gutters shrink before the table overflows");
+  assert(gutters.get(1000) <= 5 && gutters.get(390) <= 5);
   const headingOffsets = () => headings.evaluate(head => {
     const left = head.getBoundingClientRect().left;
     return [...head.querySelectorAll("th, [data-sort]")].map(el => el.getBoundingClientRect().left - left);
@@ -755,6 +757,13 @@ try {
   assert.deepEqual(await columnBounds(), firstPageColumns);
   const versionCell = listTable.locator("tbody tr").first().locator("td").last();
   assert(await versionCell.evaluate(cell => cell.scrollWidth <= cell.clientWidth + 1));
+  for (const width of [899, 641, 500, 390]) {
+    await page.setViewportSize({ width, height: 800 });
+    const overflow = await listTable.evaluate(table => table.parentElement.scrollWidth - table.parentElement.clientWidth);
+    if (width >= 500) assert(overflow <= 1, "Long version widened the issue table at " + width);
+    assert(await versionCell.evaluate(cell => cell.scrollWidth <= cell.clientWidth + 1));
+  }
+  await page.setViewportSize({ width: 1440, height: 800 });
   await expect(pageStatus).toBeHidden();
   await page.goBack();
   await verifyPage(1);

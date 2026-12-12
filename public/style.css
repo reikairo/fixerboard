@@ -331,10 +331,6 @@ tbody tr.last-viewed {
 tbody tr:last-child td {
   border-bottom: 0;
 }
-.finding {
-  min-width: 265px;
-  width: 47%;
-}
 .finding a {
   font-weight: 650;
   color: #a4eaff;
@@ -342,6 +338,10 @@ tbody tr:last-child td {
 }
 .finding a:hover {
   text-decoration: underline;
+}
+/* The toggle handler moves the description into a full-width preview row. */
+.finding details > .issue-description {
+  display: none;
 }
 .badge {
   display: inline-block;
@@ -633,9 +633,6 @@ details summary {
   .card {
     padding: 14px;
   }
-  .finding {
-    min-width: 230px;
-  }
   .titlebar {
     align-items: flex-start;
   }
@@ -727,13 +724,6 @@ th .column-sort:only-child {
   .table-wrap .column-sort:only-child {
     padding: 4px;
   }
-  .table-wrap .finding {
-    --issue-width: clamp(10rem, 46vw, 14rem);
-    width: var(--issue-width);
-    min-width: var(--issue-width);
-    max-width: var(--issue-width);
-    overflow-wrap: anywhere;
-  }
   .table-wrap :is(th, td):first-child {
     padding-left: 9px;
   }
@@ -742,9 +732,38 @@ th .column-sort:only-child {
     height: 24px;
     margin: 0;
   }
-  .table-wrap td:not(.finding) {
+  .table-wrap table:not(.issue-table) td {
     max-width: 12rem;
     overflow-wrap: break-word;
+  }
+}
+@media (width < 900px) {
+  .issue-table {
+    --column-padding: clamp(2px, calc(2vw - 10px), 6px);
+  }
+  .issue-table :is(th, td),
+  .issue-table .column-sort:only-child {
+    padding-inline: var(--column-padding);
+  }
+  .issue-table th:has(.column-sort:only-child) { padding: 0; }
+  .issue-table th { white-space: normal; }
+  .issue-table .finding { min-width: 6.5rem; }
+  .issue-table td { overflow-wrap: anywhere; }
+  .issue-table .badge { white-space: normal; }
+  .issue-table .inline-value { max-width: 100%; padding-inline: 0; }
+  .issue-table .inline-editor { width: 100%; contain: inline-size; }
+  /* Place the sort arrow below its label so an empty arrow takes no column width. */
+  .issue-table .column-sort,
+  .issue-table .column-sort:only-child {
+    position: relative;
+    padding-block: 4px .85rem;
+  }
+  .issue-table .column-sort span {
+    position: absolute;
+    inset-inline-start: var(--column-padding);
+    bottom: 0;
+    inline-size: auto;
+    line-height: 1;
   }
 }
 .table-wrap .issue-preview > td:first-child {
