@@ -8,6 +8,7 @@ import { authService, cookie } from "./auth.ts";
 import { type Database, type Row } from "./db.ts";
 import {
   batch,
+  previewBatch,
   change,
   createIssue,
   detail,
@@ -211,6 +212,10 @@ export function server(db: Database, config: Config) {
         const { ids } = body(req, raw);
         check(Array.isArray(ids), "Expected selected issue IDs");
         return send(await listIssues(db, v, url.searchParams, ids.map((id: unknown) => integer(id)), config.encodeQuery));
+      }
+      if (path === "/api/batch/preview" && post) {
+        check(v.role !== "guest", "Read-only access", 403);
+        return send(await previewBatch(db, v, body(req, raw).ids));
       }
       if (path === "/api/batch" && post) {
         check(v.role !== "guest", "Read-only access", 403);

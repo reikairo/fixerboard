@@ -89,6 +89,10 @@ Select issue checkboxes across pages and filters. **List IDs** displays the whol
 
 **Set field…** applies one value to up to 1,000 selected issues in one transaction. Maintainers can set the bug type and project priority, mark issues as taken up, request information, or attach a GitHub issue or PR. Team members can also edit issue details and iterations. Owners can assign issues, choose reviewers and change guest visibility. Each issue follows its usual access and workflow checks.
 
+Opening **Set field…** records the revisions of all selected issues across pages. If any issue changes before you apply the edit, the whole operation stops and the draft stays in the dialog. Review the latest issues before reopening the form.
+
+API clients can use the same check by posting `{"ids":[42,51]}` to `/api/batch/preview` and including the returned `selectionRevision` with the same IDs in a bulk field request to `/api/batch`. A changed selection or revision returns HTTP 409. Classification requests use the individual revisions described below.
+
 **Bug type** is an optional label of up to 120 characters. Enter a new type or pick an existing one from the suggestions. The issue list and issue details show the type. Use the column heading to sort or **More filters and sorting** to filter by type. Clearing the field removes the classification.
 
 ### Classify issues in batches

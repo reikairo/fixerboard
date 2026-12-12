@@ -8,6 +8,7 @@ import {
   batch,
   detail,
   listIssues,
+  previewBatch,
   listFieldValues,
   resolveSelection,
 } from "../src/issues.ts";
@@ -445,6 +446,8 @@ test("bulk edits preserve other fields and apply maintainer permissions to every
   const ids = [a.id, b.id];
   const [account] = await db.rows("INSERT INTO tracker_maintainers(project,name) VALUES($1,'Batch maintainer') RETURNING id", [project]);
   const maintainer = { ...account, name:"Batch maintainer", project, role:"maintainer" };
+  const preview = await previewBatch(db, maintainer, ids);
+  assert.deepEqual(Object.keys(preview), ["selectionRevision"]);
   const update = {action:"setField", field:"component", value:"Delivery", ids};
   await act(one, a.id, "setField", {field:"component", value:"Delivery"});
   const before = (await detail(db, owner, a.id)).issue.revision;
@@ -473,12 +476,30 @@ test("bulk edits preserve other fields and apply maintainer permissions to every
     assert.deepEqual(await batch(db, owner, request), {updated:0, unchanged:2});
   }
   await act(owner,b.id,"visibility",{visible:false});
+  await assert.rejects(previewBatch(db, maintainer, ids), {status:404});
+  await assert.rejects(batch(db, maintainer, {action:"priority", priority:"5", ids, ...preview}), {status:404});
   await assert.rejects(batch(db,maintainer,{action:"priority",priority:"5",ids}),{status:404});
   assert.equal((await detail(db,owner,a.id)).issue.project_priority,null);
   await assert.rejects(batch(db,maintainer,{action:"setField",field:"severity",value:3,ids}),{status:403});
   await assert.rejects(batch(db,owner,{action:"setField",field:"status",value:"done",ids}),{status:400});
   await db.rows("DELETE FROM tracker_maintainers WHERE id=$1",[account.id]);
   await assert.rejects(batch(db,maintainer,{action:"priority",priority:"5",ids:[a.id]}),{status:403});
+});
+
+test("a bulk preview binds all selected IDs and revisions, independent of order", async () => {
+  const a = await create("First selected"), b = await create("Last selected");
+  const ids = [a.id, b.id];
+  const preview = await previewBatch(db, owner, ids);
+  assert.deepEqual(await previewBatch(db, owner, [b.id, a.id]), preview);
+  const update = { action: "setField", field: "description", value: "Batch text", ids, ...preview };
+  await assert.rejects(batch(db, owner, { ...update, ids: [a.id] }), { status: 409 });
+  await act(one, b.id, "setField", { field: "description", value: "Concurrent text" });
+  await assert.rejects(batch(db, owner, update), { status: 409 });
+  assert.equal((await detail(db, owner, a.id)).issue.description, "First selected details");
+  assert.equal((await detail(db, owner, b.id)).issue.description, "Concurrent text");
+  const fresh = await previewBatch(db, owner, ids);
+  assert.deepEqual(await batch(db, owner, { ...update, ...fresh }), { updated: 2, unchanged: 0 });
+  await assert.rejects(batch(db, owner, { ...update, ...fresh }), { status: 409 });
 });
 
 test("bug types survive legacy edits, filter lists and only suggest values from visible issues", async () => {

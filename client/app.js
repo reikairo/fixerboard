@@ -40,6 +40,10 @@ const statusName = {
   deferred: "Deferred",
   done: "Done",
 };
+function issueStatus(issue) {
+  if (issue.withdrawn) return "Withdrawn";
+  return issue.resolution === "duplicate" ? "Duplicate" : statusName[issue.status];
+}
 const levels = ["Unrated", "Low", "Medium", "High"];
 let me,
   projects = [],
@@ -421,8 +425,8 @@ function selections() {
   if (authorized()) return "fb-select-" + me.name;
   return "fb-selection:" + JSON.stringify([me.role, me.project, me.id ?? null]);
 }
-function selectionReturnList() {
-  return saved(selections() + "-return", { path: "/", query: "" });
+function selectionReturnList(state = history.state) {
+  return state?.selectionReturn ?? saved(selections() + "-return", { path: "/", query: "" });
 }
 function shouldLeaveSelection(query) {
   return query.get("view") === "selected" && selection.size === 0;
@@ -509,7 +513,7 @@ async function prepareList(target, state, signal) {
   let params = new URLSearchParams(state?.issueQuery ?? target.search);
   const leavingSelection = shouldLeaveSelection(params);
   if (leavingSelection) {
-    const previous = selectionReturnList();
+    const previous = selectionReturnList(state);
     target.pathname = previous.path;
     target.search = previous.query;
     params = new URLSearchParams(previous.query);
@@ -715,7 +719,6 @@ function list({ params, key, result, catalog, components }) {
       const previous = selectionReturnList();
       navigateList(new URLSearchParams(previous.query), { path: previous.path });
     } else {
-      remember(selections() + "-return", { path: location.pathname, query: params.toString() });
       const query = new URLSearchParams({ view: "selected" });
       if (params.has("sort")) query.set("sort", params.get("sort"));
       navigateList(query, { path: "/" });
@@ -813,6 +816,7 @@ function list({ params, key, result, catalog, components }) {
     app.querySelector(".table-wrap .blank").hidden = result.rows.length > 0;
   }
   function goToPage(number, control) {
+    if (pending?.changingList) return;
     if (number === result.page) {
       pending?.controller.abort();
       return;
@@ -834,7 +838,11 @@ function list({ params, key, result, catalog, components }) {
     pending?.controller.abort();
     const controller = new AbortController();
     const submittedRevision = formRevision;
-    pending = { controller, query, path };
+    pending = { controller, query, path, changingList: !control };
+    // A page number belongs to the displayed result set. Wait for new filters
+    // before allowing page changes, but keep fast page-to-page navigation.
+    if (!control)
+      for (const el of app.querySelectorAll(".pager button, .pager input")) el.disabled = true;
     if (pageStatus.hidden) pageStatus.textContent = "Loading issues…";
     const hideLoading = showPageLoading();
     table.setAttribute("aria-busy", "true");
@@ -849,6 +857,12 @@ function list({ params, key, result, catalog, components }) {
       const applied = query.toString();
       const href = path + (applied ? "?" + applied : "");
       const state = { issueQuery: applied };
+      if (query.get("view") === "selected") {
+        state.selectionReturn = fromHistory || params.get("view") === "selected"
+          ? selectionReturnList()
+          : { path: location.pathname, query: params.toString() };
+        remember(selections() + "-return", state.selectionReturn);
+      }
       if (leavingSelection) {
         history.replaceState(state, "", href);
       } else if (fromHistory) {
@@ -906,6 +920,10 @@ function list({ params, key, result, catalog, components }) {
     } finally {
       if (pending?.controller === controller) {
         pending = null;
+        if (!control && table.isConnected) {
+          for (const el of app.querySelectorAll(".page-jump button, .page-jump input")) el.disabled = false;
+          updatePagers();
+        }
         hideLoading();
         table.removeAttribute("aria-busy");
       }
@@ -916,6 +934,12 @@ function list({ params, key, result, catalog, components }) {
   if (coverage) watchIndexCoverage(coverage, lifetime.signal);
   let catalogRequest = 0;
   activeList = {
+    refreshIterations() {
+      const picker = pageForm.elements.iteration;
+      const value = picker.value;
+      picker.replaceChildren(new Option("All", ""), ...iterations.map(i => new Option(i.project + " · " + i.name, i.id)));
+      picker.value = value;
+    },
     async refreshComponents() {
       const request = ++catalogRequest;
       try {
@@ -943,8 +967,6 @@ function list({ params, key, result, catalog, components }) {
         navigateList(new URLSearchParams(query), { path: pending?.path ?? location.pathname });
     },
     showImported() {
-      if (params.get("view") !== "selected")
-        remember(selections() + "-return", { path: location.pathname, query: params.toString() });
       return navigateList(new URLSearchParams({ view: "selected" }), { path: "/" });
     },
     cancel: () => pending?.controller.abort(),
@@ -1005,7 +1027,7 @@ function issueRows(rows) {
         '</td><td><span class="badge ' +
         esc(r.status) +
         '">' +
-        esc(r.withdrawn ? "Withdrawn" : r.resolution === "duplicate" ? "Duplicate" : statusName[r.status]) +
+        esc(issueStatus(r)) +
         "</span></td>" +
         (authorized()
           ? "<td>" +
@@ -1435,7 +1457,8 @@ async function visit(target, fromHistory = false) {
   const issue = /^\/issues\/(\d+)$/.exec(target.pathname);
   const origin = displayedState?.issueOrigin;
   const returning = !issue && origin?.url === target.href;
-  const state = fromHistory ? history.state : returning ? { issuePosition: origin, issueQuery: origin.query } : null;
+  const state = fromHistory ? history.state : returning ?
+    { issuePosition: origin, issueQuery: origin.query, selectionReturn: origin.selectionReturn } : null;
   if (pageStatus.hidden) pageStatus.textContent = issue ? "Loading issue…" : "Loading issues…";
   const hideLoading = showPageLoading();
   try {
@@ -1453,6 +1476,7 @@ async function visit(target, fromHistory = false) {
       const link = app.querySelector('.finding > a[href="' + target.pathname + '"]');
       const position = {
         url: displayedUrl, issuePath: target.pathname, query: displayedState.issueQuery, y: scrollY,
+        selectionReturn: displayedState.selectionReturn,
         linkTop: link?.getBoundingClientRect().top, tableLeft: link?.closest(".table-wrap").scrollLeft,
       };
       history.replaceState({ ...displayedState, issuePosition: position }, "", displayedUrl);
@@ -1496,7 +1520,7 @@ window.addEventListener("popstate", () => {
 });
 document.addEventListener("click", event => {
   if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-  const link = event.target.closest(".finding > a, #app > .subnav > a, #nav a, a.brand");
+  const link = event.target.closest(".finding > a, #app > .subnav > a, #nav a, a.brand, #app aside a[href^='/iterations/']");
   if (!link || link.target || link.hasAttribute("download")) return;
   const target = new URL(link.href);
   const openIssue = activeList && link.matches(".finding > a") && /^\/issues\/\d+$/.test(target.pathname);
@@ -1658,7 +1682,7 @@ function renderIssue(data) {
       .join("") +
     "</section></div>" +
     '<aside class="card"><dl class="kv">' +
-    kv("Status", r.withdrawn ? "Withdrawn" : statusName[r.status]) +
+    kv("Status", issueStatus(r)) +
     editable("severity") + editable("component") + editable("bug_type") + editable("version") +
     (internal ? editable("assignee") + kv("Next step", r.next_step) + editable("iteration_id") : "") +
     (me.role === "owner" ? editable("guest_visible") : "") +
@@ -1808,8 +1832,12 @@ async function mutateIssue(issue, action, params = {}) {
   await saveIssueChange(issue, { action, ...params });
   await refreshIssue(id);
 }
-function bulkFieldDialog() {
+async function bulkFieldDialog() {
   const ids = [...selection];
+  const list = activeList;
+  const stillSelected = () => activeList === list && ids.length === selection.size && ids.every(id => selection.has(id));
+  const { selectionRevision } = await api("batch/preview", { ids });
+  if (dialog.open || !stillSelected() || viewRequest) return;
   const fields = [["priority", "Project priority"], ["bug_type", "Bug type"], ["take", "Taken up by project"],
     ["question", "Information requested"], ["link", "GitHub issue or PR"]];
   if (authorized()) fields.push(["title","Title"], ["description","Description"], ["component","Component"],
@@ -1830,10 +1858,14 @@ function bulkFieldDialog() {
         case "visibility": data = {action: key, visible: value === "shared"}; break;
         default: data = {action: "setField", field: key, value};
       }
-      await api("batch", { ids, ...data });
-      if (key === "component") await activeList.refreshComponents();
-      if (newName) iterations = await api("iterations");
-      await activeList.restore();
+      if (!stillSelected()) throw new Error("The selection changed. Review it and reopen Set field.");
+      await api("batch", { ids, selectionRevision, ...data });
+      if (newName) {
+        iterations = await api("iterations");
+        activeList?.refreshIterations();
+      }
+      if (key === "component") await activeList?.refreshComponents();
+      if (activeList === list) await list.restore();
     });
   const render = () => {
     const key = form.elements.field.value;
@@ -2043,10 +2075,12 @@ async function route(action) {
     return modal("Select issues by ID",
       area("references", "Issue IDs (separate with spaces, commas or new lines)") +
       select("mode", "Selection", [["replace", "Replace selection"], ["add", "Add to selection"]]),
-      "Select issues", async ({references, mode}) => {
+      "Select issues", async ({references, mode}, form) => {
+        const list = activeList;
         const keys = references.trim().split(/[\s,;]+/).filter(Boolean);
         if (!keys.length) throw new Error("Enter at least one issue ID.");
         const {issues, missing, denied, ambiguous} = await api("issues/resolve", { references: keys });
+        if (!dialog.open || !form.isConnected || list !== activeList) return;
         const problems = [];
         if (missing.length) problems.push("Not found: " + missing.join(", "));
         if (denied.length) problems.push("No access: " + denied.join(", "));
@@ -2057,7 +2091,8 @@ async function route(action) {
         remember(selections(), [...selection]);
         for (const row of app.querySelectorAll("input[data-id]")) row.checked = selection.has(row.dataset.id);
         updateListSelection();
-        await activeList.showImported();
+        await list.showImported();
+        if (!dialog.open || !form.isConnected || list !== activeList) return;
         const report = app.querySelector("#selection-report");
         if (report) {
           report.textContent = [issues.length + " matched. " + selection.size + " selected.", ...problems].join(" ");

@@ -1,6 +1,6 @@
 import { projectAction, projectActions } from "./project-work.ts";
 import type { Database, Params, Query, Row } from "./db.ts";
-import { projectScoped, check, integer, RequestError, str, type Maintainer, type Member, type Viewer } from "./input.ts";
+import { projectScoped, check, hash, integer, RequestError, str, type Maintainer, type Member, type Viewer } from "./input.ts";
 
 import { model, rankedSearch, vector } from "./search.ts";
 
@@ -515,25 +515,46 @@ async function classifyBatch(db: Database, member: Member, items: unknown) {
     return { updated, unchanged: rows.length - updated };
   });
 }
+function batchIds(input: unknown) {
+  check(Array.isArray(input) && input.length > 0 && input.length <= 1000, "Select 1 to 1,000 issues");
+  return [...new Set(input.map(id => integer(id)))].sort((a, b) => a - b);
+}
+
+// Cover the entire selection, including pages the browser isn't displaying.
+// Keep individual internal revision numbers out of the maintainer response.
+async function selectionRevision(q: Query, member: Member | Maintainer, ids: number[], lock: boolean) {
+  const scoped = member.role === "maintainer";
+  const rows = await q.rows(
+    "SELECT id,revision FROM tracker_issues WHERE id IN (SELECT value::bigint FROM jsonb_array_elements_text($1::text::jsonb))" +
+      (scoped ? " AND guest_visible AND project=$2" : "") + " ORDER BY id" + (lock ? " FOR UPDATE" : ""),
+    scoped ? [JSON.stringify(ids), member.project] : [JSON.stringify(ids)],
+  );
+  check(rows.length === ids.length, "Some selected issues are no longer available. Review your selection.", 404);
+  return hash(JSON.stringify(rows.map(row => [String(row.id), row.revision])));
+}
+
+export async function previewBatch(q: Query, member: Member | Maintainer, input: unknown) {
+  return { selectionRevision: await selectionRevision(q, member, batchIds(input), false) };
+}
+
 export async function batch(db: Database, m: Member | Maintainer, d: Row) {
   if (m.role === "maintainer") {
     check((d.action === "setField" && d.field === "bug_type") || ["priority", "take", "question", "link"].includes(d.action), "Team access required", 403);
   } else if (d.action === "classify") return classifyBatch(db, m, d.items);
-  check(
-    Array.isArray(d.ids) && d.ids.length > 0 && d.ids.length <= 1000,
-    "Select 1 to 1,000 issues",
-  );
+  const ids = batchIds(d.ids);
   check(
     ["iteration", "assign", "visibility", "setField", "priority", "reviewer", "take", "question", "link"].includes(d.action),
     "Unsupported bulk action",
-  );
-  const ids = [...new Set<number>(d.ids.map((v: unknown) => integer(v)))].sort(
-    (a, b) => a - b,
   );
   return db.transaction(async (q) => {
     if (m.role === "maintainer") {
       const accounts = await q.rows("SELECT id FROM tracker_maintainers WHERE id=$1 AND project=$2 FOR SHARE", [m.id, m.project]);
       check(accounts.length, "Maintainer access has been revoked", 403);
+    }
+    if (d.selectionRevision !== undefined) {
+      const revision = await selectionRevision(q, m, ids, true);
+      check(revision === d.selectionRevision,
+        "The selection or its issues changed. Nothing was saved. Review the issues and reopen Set field.", 409);
     }
     let update = d;
     if (d.action === "iteration" && d.newName) {

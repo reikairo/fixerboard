@@ -85,6 +85,130 @@ async function checkIssueEdits(owner, origin) {
   await page.close();
 }
 
+async function checkSelectionEdits(owner, origin) {
+  const page = await owner.newPage();
+  const list = origin + "/?project=Workbench&q=Pager+fixture&sort=source";
+  const pick = n => page.getByRole("checkbox", { name: "Select PAGE-" + n, exact: true });
+  const dialog = page.getByRole("dialog");
+  const apply = dialog.getByRole("button", { name: "Apply", exact: true });
+  const bulk = async field => {
+    await page.locator('[data-action="bulkField"]').click();
+    await dialog.locator("select[name=field]").selectOption(field);
+  };
+  const issue = async id => (await (await owner.request.get(origin + "/api/issues/" + id)).json()).issue;
+  const change = async (id, data) => {
+    const response = await owner.request.post(origin + "/api/issues/" + id, { headers: { Origin: origin }, data });
+    assert.equal(response.status(), 200);
+  };
+  await page.goto(list);
+  const a = await pick(1).getAttribute("data-id"), b = await pick(2).getAttribute("data-id");
+  await pick(1).check();
+  const resolve = origin + "/api/issues/resolve";
+  const release = Promise.withResolvers();
+  await page.route(resolve, async route => {
+    const response = await route.fetch();
+    await release.promise;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  const started = page.waitForRequest(resolve), finished = page.waitForResponse(resolve);
+  try {
+    await page.locator('[data-action="selectIds"]').click();
+    await dialog.locator("textarea").fill("PAGE-2");
+    await dialog.locator("button.primary").click();
+    await started;
+    await page.keyboard.press("Escape");
+    await bulk("version");
+    await dialog.locator("[name=value]").fill("v70");
+  } finally {
+    release.resolve();
+  }
+  await (await finished).finished();
+  await page.waitForLoadState("networkidle");
+  await expect(pick(1)).toBeChecked();
+  await expect(pick(2)).not.toBeChecked();
+  await apply.click();
+  await expect(dialog).toHaveCount(0);
+  assert.equal((await issue(a)).version, "v70");
+  assert.equal((await issue(b)).version, "v1");
+
+  await page.locator('[data-page="Next"]').first().click();
+  await pick(51).check();
+  const offPage = await pick(51).getAttribute("data-id");
+  await page.locator('[data-page="First"]').first().click();
+  await expect(pick(1)).toBeChecked();
+  await bulk("description");
+  const before = (await issue(a)).description;
+  await dialog.locator("textarea").fill("Draft");
+  await change(offPage, { action: "setField", field: "description", value: "Concurrent edit" });
+  await apply.click();
+  await expect(dialog.getByRole("alert")).toContainText("Nothing was saved");
+  await expect(dialog.locator("textarea")).toHaveValue("Draft");
+  assert.equal((await issue(a)).description, before);
+  assert.equal((await issue(offPage)).description, "Concurrent edit");
+  await page.keyboard.press("Escape");
+
+  await bulk("iteration");
+  await dialog.locator("[name=newName]").fill("Sprint 7");
+  await apply.click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page.locator("#filters [name=iteration] option")).toContainText(["Workbench · Sprint 7"]);
+  await page.locator('a[href="/issues/' + a + '"]').click();
+  const priority = page.locator('.detail [data-inline="project_priority"]');
+  await priority.getByRole("button").click();
+  await priority.locator("input").fill("1.2.3");
+  await page.getByRole("link", { name: "Open iteration" }).click();
+  await expect(priority.locator("input")).toBeFocused();
+  await expect(priority.getByRole("alert")).toBeVisible();
+  await priority.locator("input").press("Escape");
+  await page.getByRole("link", { name: "Open iteration" }).click();
+  await expect(page.getByRole("heading", { name: "Sprint 7" })).toBeVisible();
+  await expect(page.locator(".finding")).toHaveCount(2);
+
+  await page.goto(list);
+  await page.locator("#show-selected").click();
+  await expect(page.locator(".finding")).toHaveCount(2);
+  await page.getByRole("link", { name: "My issues", exact: true }).click();
+  await page.waitForURL(/view=mine/);
+  await page.locator("#show-selected").click();
+  await page.waitForURL(/view=selected/);
+  await page.goBack();
+  await expect(page.getByRole("heading", { name: "My issues" })).toBeVisible();
+  await page.goBack();
+  await expect(page.getByRole("heading", { name: "Selected issues" })).toBeVisible();
+  await page.locator("#show-selected").click();
+  await page.waitForURL(list);
+  await expect(page.locator(".finding")).toHaveCount(50);
+
+  const resume = Promise.withResolvers();
+  const search = url => url.pathname === "/api/issues" && url.searchParams.get("q") === "PAGE-17";
+  await page.route(search, async route => {
+    await resume.promise;
+    await route.continue();
+  }, { times: 1 });
+  const searching = page.waitForRequest(request => search(new URL(request.url())));
+  const query = page.locator("#filters [name=q]");
+  try {
+    await query.fill("PAGE-17");
+    await query.press("Enter");
+    await searching;
+    for (const next of await page.locator('[data-page="Next"]').all()) await expect(next).toBeDisabled();
+    await expect(page.locator(".page-jump input").first()).toBeDisabled();
+  } finally {
+    resume.resolve();
+  }
+  await expect(page.locator(".finding")).toHaveCount(1);
+  await expect(pick(17)).toBeVisible();
+  await expect(query).toHaveValue("PAGE-17");
+  await expect(page.locator(".page-jump input").first()).toBeEnabled();
+
+  await change(a, { action: "duplicate", target: b, note: "Same report" });
+  await page.goto(list);
+  await expect(page.locator("tr").filter({ has: pick(1) }).locator(".badge")).toHaveText("Duplicate");
+  await page.locator('a[href="/issues/' + a + '"]').click();
+  await expect(page.locator("aside dd").first()).toHaveText("Duplicate");
+  await page.close();
+}
+
 async function checkDraftAndImport(owner, origin, db) {
   const page = await owner.newPage();
   const project = "Workbench";
@@ -1477,6 +1601,7 @@ try {
     .toBe(401);
   await external.close();
   await manager.close();
+  await checkSelectionEdits(owner, origin);
   await checkDraftAndImport(owner, origin, db);
   await page.getByRole("link", { name: "My issues" }).click();
   await expect(
