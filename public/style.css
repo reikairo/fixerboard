@@ -11,9 +11,14 @@
   --cyan: #73e6ff;
   --violet: #c4a8ff;
   --selection: #2c2042;
+  --page-gutter: 4vw;
   color: var(--text);
   background: var(--canvas);
   font-size: 15px;
+}
+:root:has(.list-controls) {
+  /* Give the issue columns the available width before spending it on the gutters. */
+  --page-gutter: clamp(4px, calc((100% - 72rem) / 2), min(4vw, 60px));
 }
 * {
   box-sizing: border-box;
@@ -45,7 +50,7 @@ header {
   gap: clamp(12px, 2vw, 30px);
   flex-wrap: wrap;
   padding-block: 8px;
-  padding-inline: 4vw;
+  padding-inline: var(--page-gutter);
   min-height: 62px;
 }
 .brand {
@@ -125,7 +130,7 @@ nav a[aria-current] {
 }
 main {
   max-width: 1520px;
-  padding: 20px 4vw 65px;
+  padding: 20px var(--page-gutter) 65px;
   margin: auto;
 }
 .titlebar,
@@ -670,6 +675,12 @@ th .column-sort:only-child {
     table-layout: fixed;
   }
   /* The issue title takes the remaining space, including columns omitted for guests. */
+  th:has(> [data-sort="source"]) {
+    white-space: normal;
+  }
+  th:has(> [data-sort="source"]) button {
+    white-space: nowrap;
+  }
   th:has(> #all) {
     width: 3.25rem;
   }
@@ -678,6 +689,12 @@ th .column-sort:only-child {
   }
   th:has(> [data-sort="severity"]) {
     width: 6rem;
+  }
+  th:has(> [data-sort="priority"]) {
+    width: 6rem;
+  }
+  th:has(> [data-sort="bug_type"]) {
+    width: 10%;
   }
   th:has(> [data-sort="status"]) {
     width: 7rem;
@@ -694,7 +711,7 @@ th .column-sort:only-child {
 }
 @media (max-width: 640px) {
   .table-wrap {
-    margin-inline: calc(4px - 4vw);
+    margin-inline: calc(4px - var(--page-gutter));
   }
   .table-wrap :is(th, td) {
     padding: 7px 4px;

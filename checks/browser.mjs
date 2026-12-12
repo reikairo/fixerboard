@@ -319,6 +319,37 @@ try {
   await page.getByText("More filters and sorting").click();
   const filterPicker = page.locator("#filters").getByLabel("Component", { exact: true });
   const headings = page.locator(".table-wrap thead");
+  const priorityHeading = headings.getByRole("button", { name: "Sort by Project priority" });
+  const gutters = [];
+  for (const width of [1440, 1140, 1000, 900, 390]) {
+    await page.setViewportSize({ width, height: 940 });
+    const layout = await priorityHeading.evaluate(button => {
+      const wordBounds = Array.from(button.childNodes)
+        .filter(node => node.nodeType === Node.TEXT_NODE)
+        .map(node => {
+          const range = document.createRange();
+          range.selectNodeContents(node);
+          return range.getBoundingClientRect();
+        });
+      const wrap = button.closest(".table-wrap");
+      return {
+        twoLines: wordBounds.length === 2 && wordBounds[1].top >= wordBounds[0].bottom,
+        gutter: wrap.getBoundingClientRect().left,
+        overflow: wrap.scrollWidth - wrap.clientWidth,
+        clippedHeadings: Array.from(button.closest("tr").cells)
+          .filter(cell => cell.scrollWidth > cell.clientWidth + 1)
+          .map(cell => cell.textContent),
+      };
+    });
+    assert(layout.twoLines, "Project priority should occupy two lines at " + width);
+    if (width >= 900) {
+      assert(layout.overflow <= 1, "Issue columns overflow at " + width);
+      assert.deepEqual(layout.clippedHeadings, [], "Clipped issue headings at " + width);
+    }
+    gutters.push(layout.gutter);
+  }
+  assert(gutters[0] > gutters[1] && gutters[1] > gutters[2], "List gutters shrink before the table overflows");
+  assert(gutters[2] <= 5 && gutters[4] <= 5);
   const headingOffsets = () => headings.evaluate(head => {
     const left = head.getBoundingClientRect().left;
     return [...head.querySelectorAll("th, [data-sort]")].map(el => el.getBoundingClientRect().left - left);

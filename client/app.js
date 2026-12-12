@@ -615,7 +615,7 @@ function list({ params, key, result, componentsFor, components }) {
     sortHeading(["component", "Component"]) +
     sortHeading(["bug_type", "Bug type"]) +
     sortHeading(["severity", "Severity"]) +
-    (collaborator() ? sortHeading(["priority","Project priority"]) : "") +
+    (collaborator() ? sortHeading(["priority", "Project<br>priority"]) : "") +
     sortHeading(["status", "Status"]) +
     (authorized() ? sortHeading(["assignee", "Assignee"]) : "") +
     sortHeading(["version", "Version"]) + "</tr>";
