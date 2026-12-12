@@ -767,3 +767,6 @@ button.primary:focus-visible {
     outline-offset: 2px;
   }
 }
+
+.priority-edit { display: inline-flex; align-items: center; gap: .25rem; }
+.priority-edit input { width: 5.5rem; }

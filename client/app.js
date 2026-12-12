@@ -49,7 +49,10 @@ let me,
   selection = new Set();
 let activeList, viewRequest;
 let displayedUrl = location.href, displayedState = history.state;
-const authorized = () => me && me.role !== "guest";
+const authorized = () => me && (me.role === "owner" || me.role === "agent");
+const collaborator = () => me && me.role !== "guest";
+const projectStates = {active:"In progress", question:"Information requested", review:"Awaiting verification", returned:"Returned for work", verified:"Verified"};
+let inviteToken;
 function recordLocation() {
   displayedUrl = location.href;
   displayedState = history.state;
@@ -252,6 +255,7 @@ function nav(active = "", listTitle = "", total) {
   headerSection = section;
 
   const sections = [["all", "/", "Issues"]];
+  if (collaborator()) sections.push(["review", "/?project_state=review", "Verification queue"]);
   if (authorized()) {
     sections.push(
       ["mine", "/?view=mine", "My issues"],
@@ -298,7 +302,7 @@ function nav(active = "", listTitle = "", total) {
     "<span>" + esc(me.name || "Guest") + "</span>" + btn("Sign out", "logout");
 }
 async function passkey(kind, bootstrap = "") {
-  const options = await api("auth/" + kind + "/begin", { bootstrap });
+  const options = await api("auth/" + kind + "/begin", inviteToken ? { invite: inviteToken } : { bootstrap });
   const create = kind === "register";
   const parse = create
     ? PublicKeyCredential.parseCreationOptionsFromJSON
@@ -331,6 +335,13 @@ function login() {
   };
 }
 async function load() {
+  if (location.pathname === "/invite") {
+    inviteToken = location.hash.slice(1);
+    history.replaceState(null,"","/invite");
+    app.innerHTML = '<section class="card login"><h1>Join a project</h1>' +
+      (inviteToken ? btn("Register project passkey","registerInvite",true) : '<p>Open the full invitation link to register a passkey.</p>') + '</section>';
+    return;
+  }
   if (location.pathname === "/share") {
     const token = location.hash.slice(1);
     history.replaceState(null, "", "/");
@@ -351,9 +362,9 @@ async function load() {
   if (authorized()) iterations = await api("iterations");
   const path = location.pathname;
 
-  if (path === "/access") return access();
+  if (path === "/access") return me.role === "owner" ? access() : location.replace("/");
   const view = new URLSearchParams(location.search).get("view");
-  if (view === "team") return team();
+  if (view === "team") return authorized() ? team() : location.replace("/");
   if (path === "/" && view === "projects") {
     if (me.role === "owner") return projectList();
     return location.replace("/");
@@ -361,6 +372,7 @@ async function load() {
   return visit(new URL(location.href), true);
 }
 const sortFields = {
+  priority: "Project priority",
   source: "ID",
   title: "Title",
   severity: "Severity",
@@ -459,7 +471,7 @@ async function prepareList(target, state, signal) {
   }
   const iteration = /^\/iterations\/(\d+)$/.exec(target.pathname)?.[1];
   const mine = params.get("view") === "mine";
-  const key = "fb-list-" + (me.name || me.project);
+  const key = me.role === "maintainer" ? "fb-list-maintainer-" + me.id : "fb-list-" + (me.name || me.project);
   const settings = localStorage.getItem(key);
   if (!leavingSelection && state?.issueQuery == null && !params.size && !iteration && settings)
     for (const [k, v] of new URLSearchParams(settings)) params.set(k, v);
@@ -512,13 +524,15 @@ function list({ params, key, result, componentsFor, components }) {
       ? selectedIteration.name
       : params.get("view") === "mine"
         ? "My issues"
-        : me.role === "guest"
+        : !authorized()
           ? me.project
           : "Issues";
+    if (params.get("project_state") === "review") return nav("review","Verification queue",result.total);
     nav(selectedIteration ? "iteration" : params.get("view") === "mine" ? "mine" : "all", title, result.total);
   }
   const form =
     select("project", "Project", projectOptions(), params.get("project"), true) +
+    (collaborator() ? select("project_state","Project work",Object.entries(projectStates),params.get("project_state"),true) : "") +
     select("component", "Component", componentOptions(components), params.get("component"), true) +
     '<label class="search">Search<input name="q" type="search" placeholder="ID, description, or component…" value="' +
     esc(params.get("q")) +
@@ -553,6 +567,7 @@ function list({ params, key, result, componentsFor, components }) {
       : "");
   const sortOrder = query => (query.get("sort") || "").split(",").filter(Boolean);
   const sortOpt = Object.entries(sortFields)
+    .filter(([k]) => k !== "priority" || collaborator())
     .filter(([k]) => authorized() || !["updated", "assignee"].includes(k))
     .flatMap(([k, v]) => [
       [k, v + " ↑"],
@@ -572,6 +587,7 @@ function list({ params, key, result, componentsFor, components }) {
     sortHeading(["source", "ID"], ["project", "Project"], ["title", "Issue"]) +
     sortHeading(["component", "Component"]) +
     sortHeading(["severity", "Severity"]) +
+    (collaborator() ? sortHeading(["priority","Project priority"]) : "") +
     sortHeading(["status", "Status"]) +
     (authorized() ? sortHeading(["assignee", "Assignee"]) : "") +
     sortHeading(["version", "Version"]) + "</tr>";
@@ -628,7 +644,7 @@ function list({ params, key, result, componentsFor, components }) {
   function syncFilters() {
     projectPicker.value = params.get("project") || "";
     projectPicker.onchange();
-    for (const name of ["component", "q", "mode", "version", "status", "severity", "assignee", "iteration"]) {
+    for (const name of ["component", "q", "mode", "version", "status", "project_state", "severity", "assignee", "iteration"]) {
       if (pageForm.elements[name]) pageForm.elements[name].value = params.get(name) || "";
     }
     if (pageForm.elements.free) pageForm.elements.free.checked = params.get("free") === "1";
@@ -671,7 +687,10 @@ function list({ params, key, result, componentsFor, components }) {
       const order = sortOrder(query);
       const field = button.dataset.sort;
       const next = order.filter((term) => term.replace(/^-/, "") !== field);
-      if (order.includes(field)) next.unshift("-" + field);
+      if (field === "priority") {
+        if (order.includes("-priority")) next.unshift("priority");
+        else if (!order.includes("priority")) next.unshift("-priority");
+      } else if (order.includes(field)) next.unshift("-" + field);
       else if (!order.includes("-" + field)) next.unshift(field);
       if (next.length) query.set("sort", next.slice(0, 5).join(","));
       else query.delete("sort");
@@ -691,6 +710,7 @@ function list({ params, key, result, componentsFor, components }) {
       "version",
       "status",
       "severity",
+      "project_state",
       "assignee",
       "iteration",
     ])
@@ -900,10 +920,11 @@ function issueRows(rows) {
         esc(r.component || "—") +
         "</td><td>" +
         esc(levels[r.severity]) +
+        (collaborator() ? '</td><td><form class="priority-edit" data-issue="'+r.id+'"><input aria-label="Project priority for '+esc(r.source_id)+'" name="priority" inputmode="decimal" maxlength="80" value="'+esc(r.project_priority ?? "")+'"><button>Save</button></form>' : "") +
         '</td><td><span class="badge ' +
         esc(r.status) +
         '">' +
-        esc(r.withdrawn ? "Withdrawn" : statusName[r.status]) +
+        esc(r.withdrawn ? "Withdrawn" : r.resolution === "duplicate" ? "Duplicate" : statusName[r.status]) +
         "</span></td>" +
         (authorized()
           ? "<td>" +
@@ -925,6 +946,25 @@ function saveListSelection() {
   activeList?.selectionChanged();
 }
 function bindIssueRows(signal) {
+  for (const form of app.querySelectorAll(".priority-edit")) {
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      const value = form.elements.priority.value.trim();
+      const button = form.querySelector("button");
+      button.disabled = true;
+      try {
+        await api("issues/" + form.dataset.issue, {
+          action: "priority",
+          priority: value || null,
+        });
+        if (form.isConnected) activeList?.restore();
+      } catch (err) {
+        notice(err);
+      } finally {
+        button.disabled = false;
+      }
+    };
+  }
   app.querySelectorAll("input[data-id]").forEach(
     (c) =>
       (c.onchange = () => {
@@ -1218,12 +1258,7 @@ function renderIssue(data) {
         : "") +
       (r.status === "active" && r.assignee ? btn("Defer", "defer") : "") +
       (r.assignee && r.status !== "done" ? btn("Release", "release") : "") +
-      (!r.withdrawn
-        ? btn(
-            r.status === "done" ? "Reopen" : "Complete",
-            r.status === "done" ? "reopen" : "done",
-          )
-        : "") +
+      (!r.withdrawn && r.status === "done" ? btn("Reopen","reopen") : "") +
       btn("Edit", "edit") +
       "</div>"
     : "";
@@ -1241,12 +1276,10 @@ function renderIssue(data) {
     "</div>" +
     buttons +
     "</section>" +
+    projectWork(r)  +
     '<h2>History and discussion</h2><section class="card">' +
-    (internal
-      ? btn("Comment", "comment", true) +
-        " " +
-        btn("Attach file", "file")
-      : "") +
+    (collaborator() ? btn("Comment","comment",true) : "") +
+    (internal ? btn("Attach file","file") : "") +
     (events.length
       ? events
           .map(
@@ -1280,7 +1313,9 @@ function renderIssue(data) {
       : '<p class="meta">No activity yet.</p>') +
     "</section>" +
     '<h2>GitHub</h2><section class="card">' +
-    (internal ? btn("Link GitHub issue", "github") : "") +
+    (collaborator() ? btn("Link GitHub issue or PR","projectLink") : "") +
+    (current.links || []).map((link,i) => '<article class="link-row"><a rel="noreferrer" href="'+esc(link.url)+'">'+esc(link.url.slice("https://github.com/".length))+'</a> '+esc(link.note)+' '+btn("Remove","unlink:"+i)+'</article>').join("") +
+    (internal ? btn("Save GitHub issue snapshot", "github") : "") +
     snapshots
       .map(
         (s) =>
@@ -1356,6 +1391,57 @@ function renderIssue(data) {
       : "") +
     "</aside></div>";
 }
+function projectWork(r) {
+  if (!collaborator()) return "";
+  const open = !r.withdrawn && r.status !== "done";
+  const reviewer =
+    me.role === "owner" || (authorized() && me.name === r.verifier);
+  const info = [
+    projectStates[r.project_state],
+    r.project_contact,
+    r.fix_revision,
+    r.resolution === "duplicate" ? "Duplicate" : "",
+  ].filter(Boolean);
+  const actions = [];
+  if (open) {
+    if (r.project_state !== "review")
+      actions.push(
+        btn("Take up", "take"),
+        btn("Request information", "question"),
+      );
+    actions.push(
+      btn("Suggest correction", "suggest"),
+      btn(
+        r.project_state === "review"
+          ? "Replace submission"
+          : "Submit fix for verification",
+        "submit",
+      ),
+    );
+    if (r.project_state === "review" && reviewer)
+      actions.push(
+        btn("Verify and close", "done", true),
+        btn("Return for work", "return"),
+      );
+    if (reviewer) actions.push(btn("Close as duplicate", "duplicate"));
+    if (me.role === "owner") actions.push(btn("Assign reviewer", "reviewer"));
+  }
+  return (
+    '<h2>Project work</h2><section class="card"><p>' +
+    esc(info.join(" · ")) +
+    "</p><p>Project priority: " +
+    esc(r.project_priority ?? "Unset") +
+    " " +
+    btn("Edit priority", "priority") +
+    "</p>" +
+    (authorized() && r.verifier
+      ? "<p>Reviewer: " + esc(r.verifier) + "</p>"
+      : "") +
+    '<div class="actions">' +
+    actions.join(" ") +
+    "</div></section>"
+  );
+}
 async function team() {
   const people = await api("people");
   nav("team");
@@ -1396,9 +1482,11 @@ async function team() {
     "</div>";
 }
 async function access() {
-  const [shares, devices] = await Promise.all([api("shares"), api("devices")]);
+  const [shares, devices, maintainers] = await Promise.all([api("shares"), api("devices"), api("maintainers")]);
   nav("access");
   app.innerHTML =
+    '<h2>Project maintainers</h2><section class="card">'+btn("Invite maintainer","invite",true)+
+    maintainers.map(m => '<div class="link-row"><span>'+esc(m.name)+' · '+esc(m.project)+' · '+esc(m.registered ? "Registered" : "Invite expires "+stamp(m.expires_at))+'</span>'+btn("Revoke access","revokeMaintainer:"+m.id)+'</div>').join("")+'</section>'+
     '<h2>Project share links</h2><section class="card">' +
     btn("Create link", "share", true) +
     shares
@@ -1459,6 +1547,7 @@ async function route(action) {
     dialog.close();
     return;
   }
+  if (key === "registerInvite") return passkey("register");
   if (key === "login" || key === "addKey")
     return passkey(key === "login" ? "login" : "register");
   if (key === "logout") {
@@ -1479,9 +1568,9 @@ async function route(action) {
     return modal(
       "Comment",
       area("body", "Text") +
-        checkbox("visible", "Visible to guests when the issue is shared", true),
+        (authorized() ? checkbox("visible", "Visible to guests when the issue is shared", true) : ""),
       "Add",
-      (d) => mutate("comment", { body: d.body, visible: !!d.visible }),
+      (d) => mutate("comment", { body: d.body, visible: !authorized() || !!d.visible }),
     );
   if (key === "file")
     return modal(
@@ -1560,7 +1649,88 @@ async function route(action) {
   }
   if (key === "visibility")
     return mutate(key, { visible: !current.issue.guest_visible });
-  if (["claim", "reopen", "done"].includes(key)) return mutate(key);
+  if (["claim", "reopen", "take"].includes(key)) return mutate(key);
+  if (key === "unlink") {
+    const link = current.links[Number(arg)];
+    return modal(
+      "Remove GitHub link",
+      "<p>" + esc(link.url) + "</p>",
+      "Remove",
+      () => mutate(key, { url: link.url }),
+    );
+  }
+  if (key === "projectLink")
+    return modal(
+      "Link GitHub issue or PR",
+      field("url", "GitHub URL", "", "type=url required") +
+        field("note", "Note (optional)"),
+      "Link",
+      (d) => mutate("link", d),
+    );
+  if (key === "priority")
+    return modal(
+      "Project priority",
+      field(
+        "priority",
+        "Priority (blank to clear)",
+        current.issue.project_priority ?? "",
+        'inputmode="decimal"',
+      ),
+      "Save",
+      (d) => mutate(key, d),
+    );
+  if (key === "reviewer")
+    return modal(
+      "Assign a trusted reviewer",
+      field(
+        "name",
+        "Internal agent name (blank for owner only)",
+        current.issue.verifier,
+      ),
+      "Save",
+      (d) => mutate(key, d),
+    );
+  if (key === "question" || key === "suggest")
+    return modal(
+      key === "question" ? "Request information" : "Suggest correction",
+      area("note", "Details"),
+      "Send",
+      (d) => mutate(key, d),
+    );
+  if (key === "submit")
+    return modal(
+      "Submit fix for verification",
+      field("fix_revision", "Commit or version", "", "required") +
+        field("url", "GitHub issue or PR (optional)", "", "type=url") +
+        area("note", "What does this fix cover?"),
+      "Submit",
+      (d) => mutate(key, d),
+    );
+  if (key === "done" || key === "return") {
+    const { submission, fix_revision } = current.issue;
+    return modal(
+      key === "done" ? "Verify and close" : "Return for work",
+      "<p>Submitted revision: " +
+        esc(fix_revision) +
+        "</p>" +
+        area(
+          "note",
+          key === "done"
+            ? "What did you verify on this revision?"
+            : "What still needs work?",
+        ),
+      key === "done" ? "Confirm verification" : "Return",
+      (d) => mutate(key, { ...d, submission, fix_revision }),
+    );
+  }
+  if (key === "duplicate")
+    return modal(
+      "Close as duplicate",
+      field("target", "Canonical issue ID", "", "required") +
+        area("note", "Why is this the same issue?"),
+      "Confirm duplicate",
+      (d) => mutate(key, d),
+    );
   if (["defer", "release"].includes(key))
     return modal(
       key === "defer" ? "Defer issue" : "Release issue",
@@ -1620,18 +1790,18 @@ async function route(action) {
         location.assign("/iterations/" + i.id);
       },
     );
-  if (key === "share")
+  if (key === "share" || key === "invite")
     return modal(
-      "New read-only link",
+      key === "invite" ? "Invite project maintainer" : "New read-only link",
       select("project", "Project", projectOptions()) +
-        field("label", "Recipient", "", "required"),
+        field(key === "invite" ? "name" : "label", "Recipient", "", "required"),
       "Create",
       async (d) => {
-        const s = await api("shares", d);
+        const s = await api(key === "invite" ? "maintainers" : "shares", d);
         dialog.close();
         await access();
         dialog.innerHTML =
-          "<h2>Guest link</h2><p>Copy this link now.</p>" +
+          (key === "invite" ? "<h2>One-time invitation</h2>" : "<h2>Guest link</h2>") + "<p>Copy this link now.</p>" +
           field("url", "URL", s.url, "readonly") +
           "<p>" +
           btn("Done", "dismiss") +
@@ -1653,6 +1823,9 @@ async function route(action) {
       },
     );
   }
+  if (key === "revokeMaintainer") return modal("Revoke project access","<p>This ends the maintainer’s sessions and invalidates their invitation and passkey for this project.</p>","Revoke access",async () => {
+    await api("maintainers",{revoke:arg}); await access();
+  });
   if (key === "revokeShare" || key === "revokeDevice") {
     await api(key === "revokeShare" ? "shares" : "devices", { revoke: arg });
     location.reload();

@@ -35,4 +35,8 @@ export const hash = (s: string | Buffer) =>
   createHash("sha256").update(s).digest("hex");
 export type Member = { role: "owner" | "agent"; name: string };
 export type Guest = { role: "guest"; project: string };
-export type Viewer = Member | Guest;
+export type Viewer = Member | Guest | Maintainer;
+export type Maintainer = { role: "maintainer"; project: string; name: string; id: number };
+export function projectScoped(v: Viewer): v is Guest | Maintainer {
+  return v.role === "guest" || v.role === "maintainer";
+}

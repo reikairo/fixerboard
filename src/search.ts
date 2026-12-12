@@ -1,5 +1,5 @@
 import type { Query } from "./db.ts";
-import { check, str, type Viewer } from "./input.ts";
+import { check, projectScoped, str, type Viewer } from "./input.ts";
 
 export const model = "Qwen/Qwen3-Embedding-4B-Q4_K_M";
 const documents = `WITH source_docs AS (
@@ -22,7 +22,7 @@ async function cosineDistance(q: Query, ref: string) {
 }
 
 export async function indexCoverage(q: Query, viewer: Viewer) {
-  const guest = viewer.role === "guest";
+  const guest = projectScoped(viewer);
   const [counts] = await q.rows(documents + `
     SELECT count(*)::int AS total, count(v.doc_key)::int AS indexed FROM docs d
     JOIN tracker_issues i ON i.id=d.issue_id

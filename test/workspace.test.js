@@ -112,7 +112,8 @@ test("batch assignment is atomic, and private comments are absent from guest sea
 test("hybrid search includes closed issues and drops embeddings of superseded content", async () => {
   const { id } = await create("Picker colours");
   await act(one, id, "claim");
-  await act(one, id, "done");
+  await act(one, id, "submit", {fix_revision:"v2",note:"Corrected colours"});
+  await act(owner,id,"done",{submission:1,fix_revision:"v2",note:"Compared the saved palette"});
   const doc = (await backlog(db)).find((d) => d.key === "i:" + id + ":1");
   const embedding = [1, ...Array(2559).fill(0)];
   const item = { key: doc.key, digest: doc.digest, embedding };
@@ -310,4 +311,106 @@ test("classification patches only supplied fields and rejects a stale batch atom
   const list = await listIssues(db, one, new URLSearchParams({ include: "description", q: first.title }));
   assert.equal(list.rows[0].description, first.description);
   assert.equal(list.rows[0].revision, updated.revision);
+});
+
+test("maintainer proposals keep original issue data and require independent, revision-bound verification", async () => {
+  const maint = { role: "maintainer", id: 123, name: "Alpha", project };
+  const { id } = await create("Bounds check");
+  const foreign = { ...maint, project: "Another project" };
+  await assert.rejects(act(foreign, id, "comment", { body: "test" }), {
+    status: 404,
+  });
+  await act(owner, id, "visibility", { visible: false });
+  await assert.rejects(act(maint, id, "priority", { priority: "1" }), {
+    status: 404,
+  });
+  await act(owner, id, "visibility", { visible: true });
+  await act(maint, id, "priority", { priority: "10,05" });
+  assert.equal(
+    (await listIssues(db, maint, new URLSearchParams({ sort: "-priority" })))
+      .rows[0].project_priority,
+    "10.05",
+  );
+  await act(maint, id, "priority", { priority: "0" });
+  assert.equal((await detail(db, maint, id)).issue.project_priority, "0");
+  await act(maint, id, "priority", { priority: null });
+  assert.equal((await detail(db, maint, id)).issue.project_priority, null);
+  await assert.rejects(act(maint, id, "priority", { priority: "NaN" }));
+  await act(maint, id, "take");
+  await act(maint, id, "question", { note: "Which version?" });
+  await act(maint, id, "suggest", { note: "Try the storage component" });
+  await act(maint, id, "comment", { body: "Public observation" });
+  await act(owner, id, "comment", { body: "Internal only", visible: false });
+  const url = "https://github.com/Example/Engine/pull/42";
+  await act(maint, id, "link", { url, note: "main fix" });
+  await act(maint, id, "link", { url });
+  await act(maint, id, "link", {
+    url: "https://github.com/example/engine/issues/14",
+  });
+  await assert.rejects(
+    act(maint, id, "link", { url: "https://example.org/engine/pull/2" }),
+  );
+  const data = await detail(db, maint, id);
+  assert.equal(data.links.length, 2);
+  assert.equal(data.issue.component, "Renderer");
+  assert.equal(
+    data.history.some((e) => e.body === "Internal only"),
+    false,
+  );
+  await assert.rejects(act(maint, id, "edit", { title: "Changed" }), {
+    status: 403,
+  });
+  await act(maint, id, "submit", {
+    fix_revision: "v1",
+    note: "First attempt",
+    url,
+  });
+  await act(owner, id, "reviewer", { name: "Alpha" });
+  const verdict = {
+    submission: 1,
+    fix_revision: "v1",
+    note: "Checked both paths",
+  };
+  await assert.rejects(act(maint, id, "done", verdict), { status: 403 });
+  await assert.rejects(act(two, id, "done", verdict), { status: 403 });
+  await act(one, id, "return", {
+    submission: 1,
+    note: "Second path still fails",
+  });
+  await act(maint, id, "submit", {
+    fix_revision: "v2",
+    note: "Second path covered",
+  });
+  await assert.rejects(act(one, id, "done", verdict), { status: 409 });
+  await assert.rejects(act(one, id, "done", { ...verdict, submission: 2 }), {
+    status: 409,
+  });
+  await assert.rejects(
+    act(one, id, "done", {
+      ...verdict,
+      submission: 2,
+      fix_revision: "v2",
+      note: "",
+    }),
+  );
+  assert(
+    (
+      await listIssues(
+        db,
+        owner,
+        new URLSearchParams({ project_state: "review" }),
+      )
+    ).rows.some((r) => r.id === id),
+  );
+  await act(one, id, "done", { ...verdict, submission: 2, fix_revision: "v2" });
+  const closed = await detail(db, owner, id);
+  assert.equal(closed.issue.resolution, "verified");
+  assert.equal(closed.history.at(-1).actor, one.name);
+  await act(owner, id, "reopen");
+  const canonical = await create("Original report");
+  await act(owner, id, "duplicate", {
+    target: canonical.id,
+    note: "Same call site",
+  });
+  assert.equal((await detail(db, owner, id)).issue.resolution, "duplicate");
 });

@@ -23,6 +23,7 @@ import {
 } from "./github.ts";
 import {
   check,
+  projectScoped,
   hash,
   integer,
   RequestError,
@@ -117,7 +118,7 @@ export function server(db: Database, config: Config) {
       if (!agentOnly && get) {
         const staticAsset = staticAssets.get(path);
         const shell =
-          ["/", "/access", "/share"].includes(path) ||
+          ["/", "/access", "/share", "/invite"].includes(path) ||
           /^\/(issues|iterations)\/\d+$/.test(path);
         const asset = staticAsset ?? (shell ? htmlAsset : undefined);
         if (asset) {
@@ -172,7 +173,7 @@ export function server(db: Database, config: Config) {
       if (path === "/api/search/coverage" && get && config.encodeQuery) return send(await indexCoverage(db, v));
       if (path === "/api/projects" && get)
         return send(
-          v.role === "guest"
+          projectScoped(v)
             ? [{ name: v.project }]
             : await db.rows("SELECT name, ARRAY(SELECT prefix FROM tracker_report_prefixes WHERE project=name ORDER BY prefix) AS prefixes FROM tracker_projects ORDER BY name"),
         );
@@ -184,13 +185,13 @@ export function server(db: Database, config: Config) {
       if (match && get) return send(await detail(db, v, integer(match[1])));
       const file = /^\/api\/files\/(\d+)$/.exec(path);
       if (file && get) {
-        const guest = v.role === "guest";
+        const guest = projectScoped(v);
         const [f] = await db.rows(
           "SELECT f.name,encode(f.content,'base64') AS content FROM tracker_files f JOIN tracker_events e ON e.id=f.event_id JOIN tracker_issues i ON i.id=e.issue_id WHERE f.event_id=$1" +
             (guest
               ? " AND e.guest_visible AND i.guest_visible AND i.project=$2"
               : ""),
-          v.role === "guest"
+          projectScoped(v)
             ? [integer(file[1]), v.project]
             : [integer(file[1])],
         );
@@ -203,7 +204,21 @@ export function server(db: Database, config: Config) {
         });
         return res.end(Buffer.from(f.content, "base64"));
       }
-      check(v.role !== "guest", "Read-only access", 403);
+      if (match && post && v.role === "maintainer") {
+        const actor = v;
+        const data = body(req, raw);
+        return send(
+          await db.transaction(async (q) => {
+            const account = await q.rows(
+              "SELECT id FROM tracker_maintainers WHERE id=$1 FOR SHARE",
+              [actor.id],
+            );
+            check(account.length, "Maintainer access has been revoked", 403);
+            return change(q, actor, integer(match[1]), data);
+          }),
+        );
+      }
+      check(!projectScoped(v), "Read-only access", 403);
       const member = v;
       if (path === "/api/iterations" && get)
         return send(
@@ -215,6 +230,8 @@ export function server(db: Database, config: Config) {
             "SELECT assignee,status,count(*) AS count FROM tracker_issues WHERE assignee IS NOT NULL AND status IN ('active','deferred') GROUP BY assignee,status ORDER BY assignee,status",
           ),
         );
+      if (path === "/api/maintainers" && get && v.role === "owner")
+        return send(await db.rows("SELECT id,name,project,expires_at,invite_digest IS NULL AS registered FROM tracker_maintainers ORDER BY project,name"));
       if (path === "/api/devices" && get && v.role === "owner")
         return send(
           await db.rows(
@@ -434,6 +451,39 @@ export function server(db: Database, config: Config) {
           }
         });
         return send({ ok: true });
+      }
+      if (path === "/api/maintainers") {
+        if (d.revoke) {
+          await db.rows("DELETE FROM tracker_maintainers WHERE id=$1", [
+            integer(d.revoke),
+          ]);
+          return send({ ok: true });
+        }
+        const project = str(d.project),
+          name = str(d.name, 100),
+          token = secret();
+        check(
+          (
+            await db.rows("SELECT name FROM tracker_projects WHERE name=$1", [
+              project,
+            ])
+          ).length,
+          "Project not found",
+          404,
+        );
+        const [account] = await db.rows(
+          "INSERT INTO tracker_maintainers(project,name,invite_digest) VALUES($1,$2,$3) ON CONFLICT(project,name) DO NOTHING RETURNING id",
+          [project, name, hash(token)],
+        );
+        check(
+          account,
+          "This project already has an invitation or account for this name",
+          409,
+        );
+        return send(
+          { id: account.id, url: config.origin + "/invite#" + token },
+          201,
+        );
       }
       if (path === "/api/shares") {
         if (d.revoke) {

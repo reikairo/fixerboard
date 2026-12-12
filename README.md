@@ -163,3 +163,13 @@ npm run test:browser
 The browser test registers a virtual passkey and exercises the owner and guest flows in a disposable database. To test the production driver, set FIXERBOARD_TEST_DATABASE_URL to a dedicated **empty test database** before running the workspace tests. The suite creates fixtures there.
 
 [MIT License](LICENSE)
+
+## Project maintainers and verification
+
+Under **Access → Invite maintainer**, select one project and enter the recipient's name. Send them the one-time invitation privately. It expires after seven days. They register a passkey in their browser and subsequently sign in with it. Revoke access from the same page to invalidate the invitation, passkey and active sessions. An existing read-only share link continues to work independently.
+
+Maintainers can see the cards, files, comments and GitHub snapshots shared with their project. They can comment, take up a report, request information, suggest a correction and set a project priority in the issue list or card. Priorities are exact decimal numbers. Sort descending for highest priority first. Blank means unranked and zero is a valid priority. Internal severity and assignment are separate. **Link GitHub issue or PR** saves a reference with an optional note. A card can have several links.
+
+Choose **Submit fix for verification** to name the commit or version, describe the fix and optionally link the PR. The issue stays open in **Verification queue**. The owner can assign a trusted internal agent to review that card. The owner or that reviewer can return it with a reason or record what they checked and close it on the submitted revision. Replacing a submission invalidates a pending decision on the previous one. A duplicate can be closed with a reason and a reference to its canonical card in the same project. Historic completed cards retain their recorded status.
+
+For the API, POST actions on the issue as before. Use `priority` with a decimal string or null, `link` or `unlink` with a GitHub URL, and `submit` with `fix_revision`, `note` and an optional `url`. List the verification queue with `GET /api/issues?project_state=review`. Re-read the card before recording a decision. Both `return` and `done` take the observed `submission` number and a nonempty `note`. For `done`, include the verified `fix_revision` as well.

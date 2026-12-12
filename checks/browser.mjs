@@ -879,6 +879,175 @@ try {
   await page.getByRole("button", { name: "Revoke" }).click();
   await expect(page.getByRole("button", { name: "Revoke" })).toHaveCount(0);
   assert.equal((await guest.request.get(origin + "/api/issues")).status(), 401);
+  // Exercise the actual invitation and verification flow with a second browser identity.
+  const manager = await owner.newPage();
+  await manager.goto(origin + "/access");
+  await manager.getByRole("button", { name: "Invite maintainer" }).click();
+  await manager
+    .getByLabel("Project", { exact: true })
+    .selectOption("Example Engine");
+  await manager.getByLabel("Recipient").fill("External maintainer");
+  await manager.getByRole("button", { name: "Create", exact: true }).click();
+  const invitation = await manager.getByLabel("URL").inputValue();
+  const external = await browser.newContext();
+  const memberPage = await external.newPage();
+  const memberCdp = await external.newCDPSession(memberPage);
+  await memberCdp.send("WebAuthn.enable");
+  await memberCdp.send("WebAuthn.addVirtualAuthenticator", {
+    options: {
+      protocol: "ctap2",
+      transport: "internal",
+      hasResidentKey: true,
+      hasUserVerification: true,
+      isUserVerified: true,
+      automaticPresenceSimulation: true,
+    },
+  });
+  await memberPage.goto(invitation);
+  await memberPage
+    .getByRole("button", { name: "Register project passkey" })
+    .click();
+  await expect(memberPage.locator("#identity")).toContainText(
+    "External maintainer",
+  );
+  const post = (context, path, data) =>
+    context.request.post(origin + "/api/" + path, {
+      data,
+      headers: { Origin: origin },
+    });
+  assert.equal(
+    (
+      await post(external, "auth/register/begin", {
+        invite: new URL(invitation).hash.slice(1),
+      })
+    ).status(),
+    403,
+  );
+  assert.deepEqual(
+    await (await external.request.get(origin + "/api/projects")).json(),
+    [{ name: "Example Engine" }],
+  );
+  assert.equal(
+    (await external.request.get(origin + "/api/files/" + privateFile)).status(),
+    404,
+  );
+  assert.equal((await external.request.get(guestSearch)).status(), 200);
+  assert.equal((await (await external.request.get(guestSearch)).json()).total, 0);
+  assert.equal(
+    (
+      await post(external, "batch", { action: "assign", ids: [1], assignee: "X" })
+    ).status(),
+    403,
+  );
+  await memberPage.getByRole("button", { name: "Sign out" }).click();
+  await memberPage
+    .getByRole("button", { name: "Sign in with a passkey" })
+    .click();
+  await expect(memberPage.locator("#identity")).toContainText(
+    "External maintainer",
+  );
+  const createCard = async (project) => {
+    const response = await post(owner, "issues", {
+      project,
+      title: "Maintainer verification flow",
+      description: "Two affected cases",
+    });
+    assert.equal(response.status(), 201);
+    return (await response.json()).id;
+  };
+  const { name: otherProject } = (
+    await (await owner.request.get(origin + "/api/projects")).json()
+  ).find((p) => p.name !== "Example Engine");
+  const otherId = await createCard(otherProject);
+  assert.equal(
+    (await external.request.get(origin + "/api/issues/" + otherId)).status(),
+    404,
+  );
+  assert.equal(
+    (
+      await post(external, "issues/" + otherId, {
+        action: "priority",
+        priority: "42",
+      })
+    ).status(),
+    404,
+  );
+  assert.equal(
+    (await external.request.get(origin + "/api/issues/2147483647")).status(),
+    404,
+  );
+  const ownId = await createCard("Example Engine");
+  const ownPath = "/issues/" + ownId;
+  await memberPage.goto(origin + "/?q=Maintainer+verification+flow");
+  const inline = memberPage.locator("form.priority-edit").first();
+  await inline.locator("input").fill("10.5");
+  await inline.getByRole("button", { name: "Save" }).click();
+  await expect
+    .poll(
+      async () =>
+        (await (await external.request.get(origin + "/api" + ownPath)).json())
+          .issue.project_priority,
+    )
+    .toBe("10.5");
+  await memberPage.goto(origin + ownPath);
+  await memberPage.getByRole("button", { name: "Comment", exact: true }).click();
+  await memberPage.getByLabel("Text", { exact: true }).fill("Two paths fixed.");
+  await memberPage.getByRole("button", { name: "Add", exact: true }).click();
+  await expect(
+    memberPage.getByText("Two paths fixed.", { exact: true }),
+  ).toBeVisible();
+  await memberPage
+    .getByRole("button", { name: "Link GitHub issue or PR" })
+    .click();
+  await memberPage
+    .getByLabel("GitHub URL")
+    .fill("https://github.com/example/engine/issues/77");
+  await memberPage.getByRole("button", { name: "Link", exact: true }).click();
+  await expect(
+    memberPage.getByRole("link", { name: "example/engine/issues/77" }),
+  ).toBeVisible();
+  await memberPage
+    .getByRole("button", { name: "Submit fix for verification" })
+    .click();
+  await memberPage.getByLabel("Commit or version").fill("1.0.2");
+  await memberPage
+    .getByLabel("GitHub issue or PR (optional)")
+    .fill("https://github.com/example/engine/pull/78");
+  await memberPage
+    .getByLabel("What does this fix cover?")
+    .fill("Both affected cases.");
+  await memberPage.getByRole("button", { name: "Submit", exact: true }).click();
+  await expect(
+    memberPage.getByRole("link", { name: "example/engine/pull/78" }),
+  ).toBeVisible();
+  await expect(
+    memberPage.getByRole("button", { name: "Verify and close" }),
+  ).toHaveCount(0);
+  await manager.goto(origin + "/?project_state=review");
+  await manager
+    .getByRole("link", { name: "Maintainer verification flow" })
+    .click();
+  await manager.getByRole("button", { name: "Verify and close" }).click();
+  await manager
+    .getByLabel("What did you verify on this revision?")
+    .fill("Checked both paths on 1.0.2");
+  await manager.getByRole("button", { name: "Confirm verification" }).click();
+  await expect(
+    manager.getByRole("button", { name: "Reopen", exact: true }),
+  ).toBeVisible();
+  await manager.goto(origin + "/access");
+  await manager
+    .getByRole("button", { name: "Revoke access", exact: true })
+    .click();
+  await manager
+    .locator("dialog")
+    .getByRole("button", { name: "Revoke access", exact: true })
+    .click();
+  await expect
+    .poll(async () => (await external.request.get(origin + "/api/me")).status())
+    .toBe(401);
+  await external.close();
+  await manager.close();
   await page.getByRole("link", { name: "My issues" }).click();
   await expect(
     page.getByRole("link", { name: "Search skips the last result" }),

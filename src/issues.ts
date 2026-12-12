@@ -1,12 +1,14 @@
+import { projectAction, projectActions } from "./project-work.ts";
 import type { Database, Params, Query, Row } from "./db.ts";
-import { check, integer, RequestError, str, type Member, type Viewer } from "./input.ts";
+import { projectScoped, check, integer, RequestError, str, type Maintainer, type Member, type Viewer } from "./input.ts";
 
 import { model, rankedSearch, vector } from "./search.ts";
 
 const summary =
   "id, project, source_id, title, withdrawn, status, component, severity, version";
+const collaboration = ",project_priority::text AS project_priority,project_state,project_contact,fix_revision,submission,resolution";
 const internal =
-  ", revision, assignee, next_step, iteration_id, guest_visible, updated_at";
+  ", verifier, revision, assignee, next_step, iteration_id, guest_visible, updated_at";
 export async function event(
   q: Query,
   id: number,
@@ -26,7 +28,7 @@ export async function event(
   return row.id;
 }
 export async function listComponents(q: Query, v: Viewer, byProject: boolean) {
-  const guest = v.role === "guest";
+  const guest = projectScoped(v);
   const columns = byProject ? "component, project" : "component";
   const rows = await q.rows(
     "SELECT DISTINCT " + columns + " FROM tracker_issues WHERE component <> ''" +
@@ -43,7 +45,7 @@ export async function listIssues(q: Query, v: Viewer, input: URLSearchParams, id
     args.push(value);
     return "$" + args.length;
   }
-  if (v.role === "guest")
+  if (projectScoped(v))
     where.push("guest_visible", "project=" + bind(v.project));
   if (ids) where.push("id = ANY(string_to_array(" + bind(ids.join(",")) + ", ',')::integer[])");
   const fields: Record<string, string> = {
@@ -51,7 +53,7 @@ export async function listIssues(q: Query, v: Viewer, input: URLSearchParams, id
     component: "component",
     version: "version",
   };
-  if (v.role !== "guest")
+  if (!projectScoped(v))
     Object.assign(fields, { assignee: "assignee", iteration: "iteration_id" });
   for (const [key, col] of Object.entries(fields)) {
     const term = input.get(key);
@@ -60,12 +62,13 @@ export async function listIssues(q: Query, v: Viewer, input: URLSearchParams, id
         col + "=" + bind(key === "iteration" ? integer(term) : str(term)),
       );
   }
+  if (v.role !== "guest" && input.get("project_state")) where.push("project_state=" + bind(str(input.get("project_state"))));
   const state = input.get("status");
   if (state === "withdrawn") where.push("withdrawn");
   else if (state) where.push("NOT withdrawn", "status=" + bind(str(state)));
-  else if (input.get("view") === "mine" && v.role !== "guest")
+  else if (input.get("view") === "mine" && !projectScoped(v))
     where.push("status IN ('active','deferred')");
-  if (input.get("free") === "1" && v.role !== "guest")
+  if (input.get("free") === "1" && !projectScoped(v))
     where.push("assignee IS NULL", "status='open'", "NOT withdrawn");
   if (input.has("severity") && input.get("severity") !== "")
     where.push("severity=" + bind(integer(input.get("severity"), 3, 0)));
@@ -82,11 +85,11 @@ export async function listIssues(q: Query, v: Viewer, input: URLSearchParams, id
         "))>0 OR to_tsvector('simple',title||' '||description) @@ plainto_tsquery('simple'," +
         ref +
         ") OR EXISTS (SELECT 1 FROM tracker_events e WHERE e.issue_id=tracker_issues.id AND e.kind='comment' " +
-        (v.role === "guest" ? "AND e.guest_visible " : "") +
+        (projectScoped(v) ? "AND e.guest_visible " : "") +
         "AND strpos(lower(e.body),lower(" +
         ref +
         "))>0) OR EXISTS (SELECT 1 FROM tracker_snapshots s WHERE s.issue_id=tracker_issues.id " +
-        (v.role === "guest" ? "AND s.guest_visible " : "") +
+        (projectScoped(v) ? "AND s.guest_visible " : "") +
         "AND (strpos(lower(concat_ws(' ',s.url,s.payload->>'title',s.payload->>'body')),lower(" +
         ref +
         "))>0 OR EXISTS (SELECT 1 FROM jsonb_array_elements(s.payload->'comments') c WHERE strpos(lower(c->>'body'),lower(" +
@@ -105,8 +108,9 @@ export async function listIssues(q: Query, v: Viewer, input: URLSearchParams, id
       "ROW(split_part(source_id,'-',1),substring(source_id from '[0-9]+$')::numeric,source_id)",
     title: "title",
   };
-  if (v.role !== "guest")
+  if (!projectScoped(v))
     Object.assign(sorts, { updated: "updated_at", assignee: "assignee" });
+  if (v.role !== "guest") sorts.priority = ranked ? "eligible.project_priority" : "tracker_issues.project_priority";
   const order = (input.get("sort") || "-severity,source")
     .split(",")
     .slice(0, 5)
@@ -126,7 +130,7 @@ export async function listIssues(q: Query, v: Viewer, input: URLSearchParams, id
   if (ranked) {
     check(encodeQuery, "Semantic search is disabled on this server", 503);
     const embedding = await encodeQuery(str(term, 500));
-    prefix = await rankedSearch(q, "SELECT *" + from, v.role === "guest",
+    prefix = await rankedSearch(q, "SELECT *" + from, projectScoped(v),
       bind(model), bind(vector(embedding)), lexical, ref);
     source = " FROM eligible JOIN hits USING(id)";
     if (!input.get("sort")) order.unshift("relevance DESC");
@@ -134,7 +138,7 @@ export async function listIssues(q: Query, v: Viewer, input: URLSearchParams, id
   const rows = await q.rows(
     prefix + "SELECT count(*) OVER() AS result_count," +
       summary +
-      (v.role === "guest" ? "" : internal) +
+      (v.role === "guest" ? "" : collaboration) + (projectScoped(v) ? "" : internal) +
       (include === "description" ? ",description" : "") +
       source +
       " ORDER BY " +
@@ -152,12 +156,12 @@ export async function listIssues(q: Query, v: Viewer, input: URLSearchParams, id
   return { rows, total, page };
 }
 export async function detail(q: Query, v: Viewer, id: number) {
-  const guest = v.role === "guest";
+  const guest = projectScoped(v);
   const [issue] = await q.rows(
     "SELECT " +
       summary +
       ",description" +
-      (guest ? "" : internal) +
+      (v.role === "guest" ? "" : collaboration) + (guest ? "" : internal) +
       " FROM tracker_issues WHERE id=$1" +
       (guest ? " AND guest_visible AND project=$2" : ""),
     guest ? [id, v.project] : [id],
@@ -175,7 +179,8 @@ export async function detail(q: Query, v: Viewer, id: number) {
       " ORDER BY id",
     [id],
   );
-  return { issue, history, snapshots };
+  const links = v.role === "guest" ? [] : await q.rows("SELECT url,note FROM tracker_issue_links WHERE issue_id=$1 ORDER BY url", [id]);
+  return { issue, history, snapshots, links };
 }
 export async function createIssue(q: Query, m: Member, data: Row) {
   const project = str(data.project),
@@ -201,22 +206,28 @@ export async function createIssue(q: Query, m: Member, data: Row) {
   await event(q, issue.id, m.name, "created", "Issue created");
   return issue;
 }
-export async function change(q: Query, m: Member, id: number, d: Row) {
+export async function change(q: Query, m: Member | Maintainer, id: number, d: Row) {
   const [old] = await q.rows(
-    "SELECT * FROM tracker_issues WHERE id=$1 FOR UPDATE",
-    [id],
+    "SELECT *, project_priority::text AS priority_before FROM tracker_issues WHERE id=$1" + (m.role === "maintainer" ? " AND guest_visible AND project=$2" : "") + " FOR UPDATE",
+    m.role === "maintainer" ? [id,m.project] : [id],
   );
   check(old, "Issue not found", 404);
-  if (d.revision !== undefined)
+  if (m.role !== "maintainer" && d.revision !== undefined)
     check(
       Number(old.revision) === integer(d.revision),
       "This issue has changed. Refresh it and try again.",
       409,
     );
+  const by = m.role === "maintainer" ? m.name + " (project maintainer)" : m.name;
+  if (projectActions.has(d.action)) {
+    const message = await projectAction(q,m,old,d);
+    return message ? {event: await event(q,id,by,d.action,message,d.action !== "reviewer")} : {ok:true};
+  }
+  if (m.role === "maintainer") check(d.action === "comment", "Team access required",403);
   if (d.action === "comment") {
     const body = str(d.body, 100000);
     return {
-      event: await event(q, id, m.name, "comment", body, d.visible === undefined || d.visible === true),
+      event: await event(q, id, by, "comment", body, m.role === "maintainer" || d.visible === undefined || d.visible === true),
     };
   }
   if (d.action === "edit") {
@@ -320,7 +331,6 @@ export async function change(q: Query, m: Member, id: number, d: Row) {
       break;
     case "defer":
     case "release":
-    case "done":
     case "reopen":
       check(
         !old.withdrawn &&
@@ -335,13 +345,8 @@ export async function change(q: Query, m: Member, id: number, d: Row) {
         status = "open";
         assignee = null;
         step = "";
+        await q.rows("UPDATE tracker_issues SET resolution='',project_state='',fix_revision='' WHERE id=$1",[id]);
         message = "Reopened";
-      }
-      if (d.action === "done") {
-        check(status !== "done", "Issue is already complete", 409);
-        status = "done";
-        message = "Done";
-        step = "";
       }
       if (d.action === "defer") {
         check(assignee && status === "active", "Claim the issue first", 409);

@@ -75,3 +75,30 @@ CREATE TABLE IF NOT EXISTS tracker_nonces (
   device text NOT NULL, nonce text NOT NULL, expires_at timestamptz NOT NULL, PRIMARY KEY(device,nonce)
 );
 CREATE INDEX IF NOT EXISTS tracker_nonce_expiry ON tracker_nonces(expires_at);
+CREATE TABLE IF NOT EXISTS tracker_maintainers (
+  id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  project text NOT NULL REFERENCES tracker_projects,
+  name text NOT NULL,
+  invite_digest text UNIQUE,
+  expires_at timestamptz NOT NULL DEFAULT now()+interval '7 days',
+  UNIQUE(project,name)
+);
+CREATE TABLE IF NOT EXISTS tracker_maintainer_keys (
+  id text PRIMARY KEY, public_key text NOT NULL, counter bigint NOT NULL,
+  maintainer_id integer NOT NULL REFERENCES tracker_maintainers ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS tracker_maintainer_sessions (
+  digest text PRIMARY KEY, maintainer_id integer NOT NULL REFERENCES tracker_maintainers ON DELETE CASCADE
+);
+ALTER TABLE tracker_challenges ADD COLUMN IF NOT EXISTS maintainer_id integer REFERENCES tracker_maintainers ON DELETE CASCADE;
+ALTER TABLE tracker_issues ADD COLUMN IF NOT EXISTS project_priority numeric;
+ALTER TABLE tracker_issues ADD COLUMN IF NOT EXISTS project_state text NOT NULL DEFAULT '';
+ALTER TABLE tracker_issues ADD COLUMN IF NOT EXISTS project_contact text NOT NULL DEFAULT '';
+ALTER TABLE tracker_issues ADD COLUMN IF NOT EXISTS fix_revision text NOT NULL DEFAULT '';
+ALTER TABLE tracker_issues ADD COLUMN IF NOT EXISTS submission integer NOT NULL DEFAULT 0;
+ALTER TABLE tracker_issues ADD COLUMN IF NOT EXISTS verifier text NOT NULL DEFAULT '';
+ALTER TABLE tracker_issues ADD COLUMN IF NOT EXISTS resolution text NOT NULL DEFAULT '';
+CREATE TABLE IF NOT EXISTS tracker_issue_links (
+  issue_id bigint NOT NULL REFERENCES tracker_issues,
+  url text NOT NULL, note text NOT NULL, PRIMARY KEY(issue_id,url)
+);
