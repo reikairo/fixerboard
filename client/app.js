@@ -48,6 +48,8 @@ let me,
   filter,
   selection = new Set();
 let activeList, viewRequest;
+const priorityWrites = new Set();
+let priorityVersion = 0;
 let displayedUrl = location.href, displayedState = history.state;
 const authorized = () => me && (me.role === "owner" || me.role === "agent");
 const collaborator = () => me && me.role !== "guest";
@@ -474,9 +476,12 @@ function watchIndexCoverage(element, signal) {
 }
 async function fetchList(query, signal) {
   while (true) {
+    if (priorityWrites.size) await Promise.allSettled(priorityWrites);
+    const version = priorityVersion;
     const page = query.get("view") === "selected"
       ? await api("issues/selected?" + query, { ids: [...selection] }, signal)
       : await api("issues?" + query, undefined, signal);
+    if (version !== priorityVersion || priorityWrites.size) continue;
     const last = Math.max(1, Math.ceil(page.total / 50));
     if (page.page <= last) return page;
     query.set("page", String(last));
@@ -797,7 +802,8 @@ function list({ params, key, result, componentsFor, components }) {
     query.set("page", String(number));
     navigateList(query, { control });
   }
-  async function navigateList(query, { path = location.pathname, control, fromHistory = false, reset = false } = {}) {
+  let priorityOrderDirty = false;
+  async function navigateList(query, { path = location.pathname, control, fromHistory = false, reset = false, priorityRefresh = false } = {}) {
     const leavingSelection = shouldLeaveSelection(query);
     if (leavingSelection) {
       const previous = selectionReturnList();
@@ -817,6 +823,7 @@ function list({ params, key, result, componentsFor, components }) {
       const requested = query.toString();
       const next = await fetchList(query, controller.signal);
       if (controller.signal.aborted) return;
+      if (priorityRefresh && app.querySelector(".priority-cell input")) return;
       const applied = query.toString();
       const href = path + (applied ? "?" + applied : "");
       const state = { issueQuery: applied };
@@ -834,6 +841,7 @@ function list({ params, key, result, componentsFor, components }) {
       params = query;
       filter = params;
       result = next;
+      priorityOrderDirty = false;
       lastPage = Math.max(1, Math.ceil(next.total / 50));
       if (!control) {
         if (formRevision === submittedRevision) syncFilters();
@@ -883,6 +891,12 @@ function list({ params, key, result, componentsFor, components }) {
   const coverage = app.querySelector("#index-coverage");
   if (coverage) watchIndexCoverage(coverage, lifetime.signal);
   activeList = {
+    priorityEdited(changed) {
+      if (changed && sortOrder(params).some(key => ["priority", "updated"].includes(key.replace(/^-/, ""))))
+        priorityOrderDirty = true;
+      if (priorityOrderDirty && !pending && !viewRequest && !app.querySelector(".priority-cell input"))
+        navigateList(new URLSearchParams(params), { fromHistory: true, priorityRefresh: true });
+    },
     selectionChanged() {
       const query = pending?.query ?? params;
       if (query.get("view") === "selected")
@@ -947,7 +961,9 @@ function issueRows(rows) {
         "</td><td>" + esc(r.bug_type || "—") +
         "</td><td>" +
         esc(levels[r.severity]) +
-        (collaborator() ? '</td><td><form class="priority-edit" data-issue="'+r.id+'"><input aria-label="Project priority for '+esc(r.source_id)+'" name="priority" inputmode="decimal" maxlength="80" value="'+esc(r.project_priority ?? "")+'"><button>Save</button></form>' : "") +
+        (collaborator() ? '</td><td class="priority-cell" data-issue="' + r.id + '">' +
+          '<button type="button" class="priority-value" data-source="' + esc(r.source_id) + '" aria-label="' +
+          esc(priorityLabel(r.source_id, r.project_priority)) + '">' + esc(r.project_priority ?? "—") + '</button>' : "") +
         '</td><td><span class="badge ' +
         esc(r.status) +
         '">' +
@@ -973,26 +989,77 @@ function saveListSelection() {
   updateListSelection();
   activeList?.selectionChanged();
 }
-function bindIssueRows(signal) {
-  for (const form of app.querySelectorAll(".priority-edit")) {
-    form.onsubmit = async (e) => {
-      e.preventDefault();
-      const value = form.elements.priority.value.trim();
-      const button = form.querySelector("button");
-      button.disabled = true;
-      try {
-        await api("issues/" + form.dataset.issue, {
-          action: "priority",
-          priority: value || null,
-        });
-        if (form.isConnected) activeList?.restore();
-      } catch (err) {
-        notice(err);
-      } finally {
-        button.disabled = false;
-      }
-    };
+function priorityLabel(source, value) {
+  return "Edit project priority for " + source + ": " + (value ?? "unset");
+}
+function editPriority(cell, button) {
+  const previous = button.textContent === "—" ? "" : button.textContent;
+  const input = document.createElement("input");
+  input.value = previous;
+  input.inputMode = "decimal";
+  input.maxLength = 80;
+  input.setAttribute("aria-label", "Project priority for " + button.dataset.source);
+  button.replaceWith(input);
+  input.focus();
+  input.select();
+
+  function finish(value) {
+    button.textContent = value ?? "—";
+    button.setAttribute("aria-label", priorityLabel(button.dataset.source, value));
+    cell.replaceChildren(button);
   }
+  input.onkeydown = event => {
+    if (event.isComposing) return;
+    if (event.key === "Enter") {
+      event.preventDefault();
+      input.blur();
+    } else if (event.key === "Escape" && !input.readOnly) {
+      event.preventDefault();
+      input.value = previous;
+      input.blur();
+      button.focus();
+    }
+  };
+  input.onblur = async () => {
+    if (input.readOnly) return;
+    const value = input.value.trim();
+    if (value === previous) {
+      finish(previous || null);
+      activeList?.priorityEdited(false);
+      return;
+    }
+    input.readOnly = true;
+    input.setAttribute("aria-busy", "true");
+    input.removeAttribute("aria-invalid");
+    const request = api("issues/" + cell.dataset.issue, { action: "priority", priority: value || null });
+    priorityWrites.add(request);
+    try {
+      const saved = await request;
+      priorityVersion++;
+      finish(saved.project_priority);
+      if (cell.isConnected) activeList?.priorityEdited(true);
+    } catch (err) {
+      if (!cell.isConnected) return notice(err);
+      let message = cell.querySelector("[role=alert]");
+      if (!message) {
+        message = document.createElement("small");
+        message.id = "priority-error-" + cell.dataset.issue;
+        message.setAttribute("role", "alert");
+        cell.append(message);
+      }
+      message.textContent = err.message;
+      input.setAttribute("aria-describedby", message.id);
+      input.setAttribute("aria-invalid", "true");
+    } finally {
+      priorityWrites.delete(request);
+      input.readOnly = false;
+      input.removeAttribute("aria-busy");
+    }
+  };
+}
+function bindIssueRows(signal) {
+  for (const button of app.querySelectorAll(".priority-value"))
+    button.onclick = () => editPriority(button.closest(".priority-cell"), button);
   app.querySelectorAll("input[data-id]").forEach(
     (c) =>
       (c.onchange = () => {
@@ -1206,6 +1273,7 @@ async function visit(target, fromHistory = false) {
   if (pageStatus.hidden) pageStatus.textContent = issue ? "Loading issue…" : "Loading issues…";
   const hideLoading = showPageLoading();
   try {
+    if (issue && priorityWrites.size) await Promise.allSettled(priorityWrites);
     const data = issue ? await api("issues/" + issue[1], undefined, request.signal)
       : await prepareList(target, state, request.signal);
     if (request.signal.aborted) return;

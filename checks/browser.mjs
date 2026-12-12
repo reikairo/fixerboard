@@ -1041,16 +1041,68 @@ try {
   await typeDialog.getByRole("button",{name:"Apply"}).click();
   await expect(memberPage.locator("tbody tr").getByText("Incorrect result",{exact:true})).toHaveCount(2);
   await memberPage.goto(origin + "/?q=Maintainer+verification+flow");
-  const inline = memberPage.locator('form.priority-edit[data-issue="' + ownId + '"]');
-  await inline.locator("input").fill("10.5");
-  await inline.getByRole("button", { name: "Save" }).click();
-  await expect
-    .poll(
-      async () =>
-        (await (await external.request.get(origin + "/api" + ownPath)).json())
-          .issue.project_priority,
-    )
-    .toBe("10.5");
+  const cell = id => memberPage.locator('.priority-cell[data-issue="' + id + '"]');
+  const firstPriority = cell(ownId), secondPriority = cell(secondId);
+  const firstEditor = firstPriority.getByRole("textbox"), secondEditor = secondPriority.getByRole("textbox");
+  const readPriority = async id => (await (await external.request.get(origin + "/api/issues/" + id)).json()).issue.project_priority;
+  let writes = 0;
+  memberPage.on("request", request => {
+    if (request.method() === "POST" && /\/api\/issues\/\d+$/.test(request.url()) && request.postDataJSON()?.action === "priority") writes++;
+  });
+  await expect(firstPriority.getByRole("button")).toHaveText("2.75");
+  await expect(firstEditor).toHaveCount(0);
+  await firstPriority.getByRole("button").click();
+  await expect(firstEditor).toBeFocused();
+  await firstEditor.press("Tab");
+  await expect(firstPriority.getByRole("button")).toHaveText("2.75");
+  const releasePriority = Promise.withResolvers();
+  const priorityPosted = Promise.withResolvers();
+  await memberPage.route(origin + "/api" + ownPath, async route => {
+    priorityPosted.resolve();
+    await releasePriority.promise;
+    await route.continue();
+  }, {times: 1});
+  try {
+    await firstPriority.getByRole("button").click();
+    await firstEditor.fill("10,5");
+    await secondPriority.getByRole("button").click();
+    await priorityPosted.promise;
+    await expect(firstEditor).toHaveAttribute("readonly", "");
+    await expect(firstPriority.getByRole("button")).toHaveCount(0);
+    await expect(secondEditor).toBeFocused();
+  } finally { releasePriority.resolve(); }
+  await expect(firstPriority.getByRole("button")).toHaveText("10.5");
+  assert.equal(await readPriority(ownId), "10.5");
+  assert.equal(writes, 1);
+  await expect(secondEditor).toBeFocused();
+  await secondEditor.fill("invalid");
+  await secondEditor.press("Tab");
+  await expect(secondPriority.getByRole("alert")).toHaveText("Enter a decimal priority");
+  await expect(secondEditor).toHaveValue("invalid");
+  assert.equal(await readPriority(secondId), "2.75");
+  await secondEditor.fill("0");
+  await secondEditor.press("Tab");
+  await expect(secondPriority.getByRole("button")).toHaveText("0");
+  assert.equal(await readPriority(secondId), "0");
+  await secondPriority.getByRole("button").click();
+  await secondEditor.fill("");
+  await secondEditor.press("Tab");
+  await expect(secondPriority.getByRole("button")).toHaveText("—");
+  assert.equal(await readPriority(secondId), null);
+  await secondPriority.getByRole("button").focus();
+  await memberPage.keyboard.press("Enter");
+  await expect(secondEditor).toHaveValue("");
+  await secondEditor.fill("100");
+  await secondEditor.press("Escape");
+  await expect(secondPriority.getByRole("button")).toHaveText("—");
+  assert.equal(writes, 4);
+  await memberPage.getByRole("button", {name: "Sort by Project priority"}).click();
+  const priorities = memberPage.locator(".priority-value");
+  await expect(priorities).toHaveText(["10.5", "—"]);
+  await secondPriority.getByRole("button").click();
+  await secondEditor.fill("12");
+  await secondEditor.press("Tab");
+  await expect(priorities).toHaveText(["12", "10.5"]);
   await memberPage.goto(origin + ownPath);
   await memberPage.getByRole("button",{name:"Edit bug type"}).click();
   await expect(typeDialog.locator("datalist option[value='Incorrect result']")).toHaveCount(1);

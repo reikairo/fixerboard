@@ -262,6 +262,24 @@ export async function change(q: Query, m: Member | Maintainer, id: number, d: Ro
       409,
     );
   const by = m.role === "maintainer" ? m.name + " (project maintainer)" : m.name;
+  if (d.action === "priority") {
+    const raw = d.priority;
+    const next =
+      raw === null || raw === ""
+        ? null
+        : str(String(raw), 80).replace(",", ".");
+    check(
+      next === null || /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(next),
+      "Enter a decimal priority",
+    );
+    const [row] = await q.rows(
+      "UPDATE tracker_issues SET project_priority=$2::numeric WHERE id=$1 AND project_priority IS DISTINCT FROM $2::numeric RETURNING project_priority::text AS value",
+      [id, next],
+    );
+    if (!row) return { ok: true, project_priority: old.priority_before };
+    const message = "Project priority: " + (old.priority_before ?? "unset") + " → " + (row.value ?? "unset");
+    return { event: await event(q, id, by, "priority", message, true), project_priority: row.value };
+  }
   if (projectActions.has(d.action)) {
     const message = await projectAction(q,m,old,d);
     return message ? {event: await event(q,id,by,d.action,message,d.action !== "reviewer")} : {ok:true};

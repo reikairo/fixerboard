@@ -768,5 +768,17 @@ button.primary:focus-visible {
   }
 }
 
-.priority-edit { display: inline-flex; align-items: center; gap: .25rem; }
-.priority-edit input { width: 5.5rem; }
+.priority-value {
+  min-width: 2rem;
+  min-height: 2rem;
+  padding: .15rem .3rem;
+  border: 0;
+  background: transparent;
+  color: var(--cyan);
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+}
+.priority-value:hover { text-decoration: underline; }
+.priority-cell input { width: 5.5rem; }
+.priority-cell input[aria-busy] { cursor: progress; }
+.priority-cell [role=alert] { display: block; }

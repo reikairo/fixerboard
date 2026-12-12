@@ -3,7 +3,6 @@ import type { Query, Row } from "./db.ts";
 import { issueURL } from "./github.ts";
 
 export const projectActions = new Set([
-  "priority",
   "take",
   "question",
   "suggest",
@@ -40,30 +39,9 @@ export async function projectAction(
     check(canVerify, "Reviewer access required", 403);
   if (data.action === "reviewer")
     check(actor.role === "owner", "Owner access required", 403);
-  if (!["link", "unlink", "priority"].includes(data.action))
+  if (!["link", "unlink"].includes(data.action))
     check(!issue.withdrawn && issue.status !== "done", "Issue is closed", 409);
   switch (data.action) {
-    case "priority": {
-      const raw = data.priority;
-      const next =
-        raw === null || raw === ""
-          ? null
-          : str(String(raw), 80).replace(",", ".");
-      check(
-        next === null || /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(next),
-        "Enter a decimal priority",
-      );
-      const [row] = await q.rows(
-        "UPDATE tracker_issues SET project_priority=$2::numeric WHERE id=$1 AND project_priority IS DISTINCT FROM $2::numeric RETURNING project_priority::text AS value",
-        [id, next],
-      );
-      return row
-        ? "Project priority: " +
-            (issue.priority_before ?? "unset") +
-            " → " +
-            (row.value ?? "unset")
-        : null;
-    }
     case "link":
     case "unlink": {
       const url = githubLink(data.url);

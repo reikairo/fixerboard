@@ -327,7 +327,9 @@ test("maintainer proposals keep original issue data and require independent, rev
     status: 404,
   });
   await act(owner, id, "visibility", { visible: true });
-  await act(maint, id, "priority", { priority: "10,05" });
+  const savedPriority = await act(maint, id, "priority", { priority: "10,05" });
+  assert.equal(savedPriority.project_priority, "10.05");
+  assert.deepEqual(await act(maint, id, "priority", { priority: "10.050" }), {ok:true, project_priority:"10.05"});
   assert.equal(
     (await listIssues(db, maint, new URLSearchParams({ sort: "-priority" })))
       .rows[0].project_priority,
