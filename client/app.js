@@ -130,7 +130,7 @@ function area(name, label, value = "") {
   return (
     "<label>" +
     esc(label) +
-    '<textarea name="' +
+    '<textarea aria-label="' + esc(label) + '" name="' +
     name +
     '">' +
     esc(value) +
@@ -388,7 +388,8 @@ function componentOptions(components, current) {
   return names.map((name) => [name, name]);
 }
 function selections() {
-  return "fb-select-" + (me.name || "guest");
+  if (authorized()) return "fb-select-" + me.name;
+  return "fb-selection:" + JSON.stringify([me.role, me.project, me.id ?? null]);
 }
 function selectionReturnList() {
   return saved(selections() + "-return", { path: "/", query: "" });
@@ -581,9 +582,7 @@ function list({ params, key, result, componentsFor, components }) {
   }
   const head =
     "<tr>" +
-    (authorized()
-      ? '<th><input aria-label="Select this page" id="all" type="checkbox"></th>'
-      : "") +
+    '<th><input aria-label="Select this page" id="all" type="checkbox"></th>' +
     sortHeading(["source", "ID"], ["project", "Project"], ["title", "Issue"]) +
     sortHeading(["component", "Component"]) +
     sortHeading(["severity", "Severity"]) +
@@ -595,23 +594,21 @@ function list({ params, key, result, componentsFor, components }) {
   app.innerHTML =
     '<form id="filters" class="panel"><div class="toolbar">' +
     form +
-    "<button>Search</button>" +
+    "<button>Search</button>" + btn("Select by IDs…", "selectIds") +
     '<button type="button" name="resetFilters">Reset</button>' +
     '</div><details class="sorts"><summary>More filters and sorting</summary><div class="toolbar">' +
     extra +
     "<button>Apply</button></div></details></form>" +
     (me.semanticSearch ? '<div id="index-coverage" role="status" hidden></div>' : "") +
     '<div class="list-controls">' +
-    (authorized()
-      ? '<fieldset id="bulk" class="actions" aria-label="Selection actions" disabled>' +
+    '<fieldset id="bulk" class="actions" aria-label="Selection actions" disabled>' +
         '<b>Selected: <output>0</output></b>' +
         '<button type="button" id="show-selected">Show selected</button>' +
-        btn("Set iteration…", "bulkIteration") +
-        (me.role === "owner" ? btn("Assign…", "bulkAssign") : "") +
-        btn("Clear selection", "clear") + "</fieldset>"
-      : "") +
+        btn("List IDs", "listIds") +
+        (collaborator() ? btn("Set field…", "bulkField") : "") +
+        btn("Clear selection", "clear") + "</fieldset>" +
     pagination("above") +
-    '</div><div class="table-wrap"><table><thead>' +
+    '</div><div id="selection-report" role="status" hidden></div><div class="table-wrap"><table><thead>' +
     head +
     "</thead><tbody>" +
     issueRows(result.rows) +
@@ -808,6 +805,7 @@ function list({ params, key, result, componentsFor, components }) {
         history.replaceState(state, "", href);
       }
       recordLocation();
+      app.querySelector("#selection-report").hidden = true;
       params = query;
       filter = params;
       result = next;
@@ -865,6 +863,11 @@ function list({ params, key, result, componentsFor, components }) {
       if (query.get("view") === "selected")
         navigateList(new URLSearchParams(query), { path: pending?.path ?? location.pathname });
     },
+    showImported() {
+      if (params.get("view") !== "selected")
+        remember(selections() + "-return", { path: location.pathname, query: params.toString() });
+      return navigateList(new URLSearchParams({ view: "selected" }), { path: "/" });
+    },
     cancel: () => pending?.controller.abort(),
     restore: () => navigateList(new URLSearchParams(history.state?.issueQuery ?? location.search), { fromHistory: true }),
     dispose() {
@@ -895,15 +898,13 @@ function issueRows(rows) {
     .map(
       (r) =>
         "<tr>" +
-        (authorized()
-          ? '<td><input type="checkbox" data-id="' +
+        '<td><input type="checkbox" data-id="' +
             r.id +
             '" aria-label="Select ' +
             esc(r.source_id) +
             '" ' +
             (selection.has(String(r.id)) ? "checked" : "") +
-            "></td>"
-          : "") +
+            "></td>" +
         '<td class="finding"><div class="key">' +
         esc(r.source_id) +
         " · " +
@@ -941,6 +942,7 @@ function issueRows(rows) {
     .join("");
 }
 function saveListSelection() {
+  app.querySelector("#selection-report").hidden = true;
   remember(selections(), [...selection]);
   updateListSelection();
   activeList?.selectionChanged();
@@ -1541,6 +1543,54 @@ async function mutate(action, params = {}) {
   });
   await refreshIssue(id);
 }
+function bulkFieldDialog() {
+  const ids = [...selection];
+  const fields = [["priority", "Project priority"], ["take", "Taken up by project"],
+    ["question", "Information requested"], ["link", "GitHub issue or PR"]];
+  if (authorized()) fields.push(["title","Title"], ["description","Description"], ["component","Component"],
+    ["version","Version"], ["severity","Severity"], ["iteration","Iteration"]);
+  if (me.role === "owner") fields.push(["assign","Assignee"], ["reviewer","Reviewer"], ["visibility","Guest visibility"]);
+  const form = modal("Set a field on " + ids.length + " selected issues",
+    select("field", "Field", fields) + '<div class="form" data-value></div>', "Apply",
+    async ({field: key, value, newName, project}) => {
+      let data;
+      switch (key) {
+        case "priority": data = {action: key, priority: value.trim()}; break;
+        case "take": data = {action: key}; break;
+        case "question": data = {action: key, note: value}; break;
+        case "link": data = {action: key, url: value}; break;
+        case "iteration": data = {action: key, iteration: value || null, newName, project}; break;
+        case "assign": data = {action: key, assignee: value}; break;
+        case "reviewer": data = {action: key, name: value}; break;
+        case "visibility": data = {action: key, visible: value === "shared"}; break;
+        default: data = {action: "setField", field: key, value};
+      }
+      await api("batch", { ids, ...data });
+      if (newName) iterations = await api("iterations");
+      await activeList.restore();
+    });
+  const render = () => {
+    const key = form.elements.field.value;
+    let input;
+    switch (key) {
+      case "priority": input = field("value", "Project priority (blank to clear)", "", 'inputmode="decimal" maxlength="80"'); break;
+      case "severity": input = select("value","Severity", levels.map((label, i) => [i, label])); break;
+      case "visibility": input = select("value","Guest visibility", [["shared","Visible"], ["hidden","Hidden"]]); break;
+      case "iteration":
+        input = select("value","Iteration", [["","Remove from iteration"], ...iterations.map(i => [i.id,i.project + " · " + i.name])]) +
+          field("newName","Or create an iteration") + select("project","Project for new iteration", projectOptions(),filter.get("project"));
+        break;
+      case "take": input = ""; break;
+      case "question": input = area("value","Question for the reporter"); break;
+      case "description": input = area("value","Description"); break;
+      default: input = field("value", fields.find(([id]) => id === key)[1], "",
+        ["assign", "link", "title"].includes(key) ? "required" : "");
+    }
+    form.querySelector("[data-value]").innerHTML = input;
+  };
+  form.elements.field.onchange = render;
+  render();
+}
 async function route(action) {
   const [key, arg] = action.split(":");
   if (key === "dismiss") {
@@ -1557,6 +1607,7 @@ async function route(action) {
     return;
   }
   if (key === "clear") {
+    app.querySelector("#selection-report").hidden = true;
     selection.clear();
     for (const row of app.querySelectorAll("input[data-id]:checked")) row.checked = false;
     saveListSelection();
@@ -1738,47 +1789,48 @@ async function route(action) {
       "Save",
       (d) => mutate(key, d),
     );
-  if (key === "bulkIteration" || key === "bulkAssign") {
-    const assign = key === "bulkAssign";
-    return modal(
-      assign
-        ? "Assign selected issues"
-        : "Set iteration for selected issues",
-      assign
-        ? field("assignee", "Assignee", "", "required")
-        : select(
-            "iteration",
-            "Iteration",
-            [
-              ["", "Remove from iteration"],
-              ...iterations.map((i) => [i.id, i.project + " · " + i.name]),
-            ],
-            null,
-          ) +
-            field("newName", "Or create an iteration") +
-            select(
-              "project",
-              "Project for new iteration",
-              projectOptions(),
-              filter.get("project"),
-            ),
-      "Apply",
-      async (d) => {
-        const id = d.newName
-          ? (await api("iterations", { project: d.project, name: d.newName }))
-              .id
-          : d.iteration || null;
-        await api(
-          "batch",
-          assign
-            ? { ids: [...selection], action: "assign", assignee: d.assignee }
-            : { ids: [...selection], action: "iteration", iteration: id },
-        );
-        remember(selections(), []);
-        location.reload();
-      },
-    );
+  if (key === "selectIds")
+    return modal("Select issues by ID",
+      area("references", "Issue IDs (separate with spaces, commas or new lines)") +
+      select("mode", "Selection", [["replace", "Replace selection"], ["add", "Add to selection"]]),
+      "Select issues", async ({references, mode}) => {
+        const keys = references.trim().split(/[\s,;]+/).filter(Boolean);
+        if (!keys.length) throw new Error("Enter at least one issue ID.");
+        const {issues, missing, denied, ambiguous} = await api("issues/resolve", { references: keys });
+        const problems = [];
+        if (missing.length) problems.push("Not found: " + missing.join(", "));
+        if (denied.length) problems.push("No access: " + denied.join(", "));
+        if (ambiguous.length) problems.push("Ambiguous IDs (use numeric IDs): " + ambiguous.join(", "));
+        if (!issues.length) throw new Error([...problems, "Your selection was preserved."].join(". "));
+        if (mode === "replace") selection.clear();
+        for (const issue of issues) selection.add(String(issue.id));
+        remember(selections(), [...selection]);
+        for (const row of app.querySelectorAll("input[data-id]")) row.checked = selection.has(row.dataset.id);
+        updateListSelection();
+        await activeList.showImported();
+        const report = app.querySelector("#selection-report");
+        if (report) {
+          report.textContent = [issues.length + " matched. " + selection.size + " selected.", ...problems].join(" ");
+          report.hidden = false;
+        }
+      });
+  if (key === "listIds") {
+    const {issues, missing, denied} = await api("issues/resolve", { references: [...selection] });
+    const unavailable = missing.length + denied.length;
+    const form = modal("Selected issue IDs",
+      area("identifiers", "Issue IDs", issues.map(i => i.identifier).join("\n")) +
+      (unavailable ? "<p>" + unavailable + " selected issues are no longer available.</p>" : ""),
+      "Copy IDs", async (_, form) => {
+        const box = form.elements.identifiers;
+        box.select();
+        try { await navigator.clipboard.writeText(box.value); }
+        catch { throw new Error("Use the copy command to copy the selected text."); }
+      });
+    form.elements.identifiers.readOnly = true;
+    form.elements.identifiers.select();
+    return;
   }
+  if (key === "bulkField") return bulkFieldDialog();
   if (key === "iteration")
     return modal(
       "Create iteration",

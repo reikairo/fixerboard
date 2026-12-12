@@ -83,6 +83,12 @@ node agent/request.ts GET /api/people
 
 A conflicting claim returns HTTP 409 and identifies the existing assignee. The owner may assign or release work through the browser. Workflow changes and comments are recorded under the authenticated actor.
 
+### Work with a selection
+
+Select issue checkboxes across pages and filters. **List IDs** displays the whole selection, one ID per line, with a copy button. **Select by IDs…** accepts these keys or numeric issue IDs, separated by whitespace, commas or semicolons. Replace the selection or add to it. The board opens the selected issues together. Matching issues are selected even when other keys fail. The result lists missing IDs, IDs without access and ambiguous IDs separately. If nothing matches, the previous selection stays intact. If a source key appears in multiple visible projects, **List IDs** supplies the unique numeric ID with a `#` prefix. Guests can use both directions within their shared project.
+
+**Set field…** applies one value to up to 1,000 selected issues in one transaction. Maintainers can set project priority, mark issues as taken up, request information, or attach a GitHub issue or PR. Team members can also edit issue details and iterations. Owners can assign issues, choose reviewers and change guest visibility. Each issue follows its usual access and workflow checks.
+
 ### Classify issues in batches
 
 Read `GET /api/issues?project=Workbench&include=description&sort=source&page=1` for up to 50 issues with their descriptions. Member responses include each issue's current revision. Keep the same sort order while paging.

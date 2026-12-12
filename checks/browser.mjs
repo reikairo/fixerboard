@@ -420,6 +420,26 @@ try {
   await verifyPage(2);
   for (const n of picked.slice(5)) await issueCheckbox(n).check();
   const beforeSelection = page.url();
+  await bulk.getByRole("button",{name:"List IDs"}).click();
+  await expect(page.locator("dialog[open]")).toBeVisible();
+  await owner.grantPermissions(["clipboard-read", "clipboard-write"], { origin });
+  await page.getByRole("button", { name: "Copy IDs", exact: true }).click();
+  await expect(page.locator("dialog")).not.toBeVisible();
+  const exported = await page.evaluate(() => navigator.clipboard.readText());
+  assert.deepEqual(exported.split("\n"), picked.map(n => "PAGE-" + n));
+  await clearSelection.click();
+  await page.getByRole("button", { name: "Select by IDs…" }).click();
+  const entries = exported.toLowerCase().split("\n");
+  await page.locator("textarea[name=references]").fill(entries.slice(0, 5).join(", "));
+  await page.getByRole("button", { name: "Select issues", exact: true }).click();
+  await expect(page.locator("tbody tr")).toHaveCount(5);
+  await page.getByRole("button", { name: "Select by IDs…" }).click();
+  await page.locator("dialog select[name=mode]").selectOption("add");
+  await page.locator("textarea[name=references]").fill(entries.slice(5).join("\n") + " PAGE-1");
+  await page.getByRole("button", { name: "Select issues", exact: true }).click();
+  await expect(page.locator("tbody tr")).toHaveCount(10);
+  await bulk.getByRole("button",{name:"Back to list"}).click();
+  await verifyPage(2);
   await page.reload();
   await bulk.getByRole("button", { name: "Show selected" }).click();
   await expect(page.getByRole("heading", { name: "Selected issues" })).toBeVisible();
@@ -810,7 +830,26 @@ try {
   const reader = await guest.newPage();
   await reader.goto(share);
   await expect(reader.locator('#filters [name="component"] option')).toHaveText(["All", "Index", "Search"]);
-  await expect(reader.locator("#bulk")).toHaveCount(0);
+  await reader.getByLabel("Select this page").check();
+  await expect(reader.getByRole("button",{name:"Set field…"})).toHaveCount(0);
+  await reader.getByRole("button",{name:"List IDs"}).click();
+  const guestIds = await reader.getByLabel("Issue IDs",{exact:true}).inputValue();
+  assert(guestIds.length > 0);
+  await reader.getByRole("button",{name:"Cancel",exact:true}).click();
+  await reader.getByRole("button",{name:"Clear selection"}).click();
+  await reader.getByRole("button",{name:"Select by IDs…"}).click();
+  const inputIds = reader.locator("textarea[name=references]");
+  await inputIds.fill("UNKNOWN-999999");
+  await reader.getByRole("button",{name:"Select issues",exact:true}).click();
+  await expect(reader.locator("dialog [role=alert]")).toContainText("Not found: UNKNOWN-999999");
+  const [restricted] = await db.rows("SELECT id FROM tracker_issues WHERE project<>'Example Engine' LIMIT 1");
+  await inputIds.fill(guestIds + ",UNKNOWN-999999,#" + restricted.id);
+  await reader.getByRole("button",{name:"Select issues",exact:true}).click();
+  await expect(reader.getByRole("heading",{name:"Selected issues"})).toBeVisible();
+  await expect(reader.locator("#selection-report")).toContainText("Not found: UNKNOWN-999999");
+  await expect(reader.locator("#selection-report")).toContainText("No access: #" + restricted.id);
+  await expect(reader.locator("#bulk output")).toHaveText(String(guestIds.split("\n").length));
+  await reader.getByRole("button",{name:"Back to list"}).click();
   const preview = reader.locator(`details[data-issue="${new URL(issueURL).pathname.split("/").pop()}"]`);
   await preview.locator("summary").tap();
   await expect(reader.locator(".last-viewed > .finding > a")).toBeFocused();
@@ -978,8 +1017,22 @@ try {
   );
   const ownId = await createCard("Example Engine");
   const ownPath = "/issues/" + ownId;
+  const secondId = await createCard("Example Engine");
+  await memberPage.getByRole("button",{name:"Select by IDs…"}).click();
+  await memberPage.locator("textarea[name=references]").fill(ownId + " " + secondId);
+  await memberPage.getByRole("button",{name:"Select issues",exact:true}).click();
+  await expect(memberPage.locator("tbody tr")).toHaveCount(2);
+  await memberPage.getByRole("button",{name:"Set field…"}).click();
+  await expect(memberPage.getByLabel("Field",{exact:true}).locator("option")).toHaveText(
+    ["Project priority","Taken up by project","Information requested","GitHub issue or PR"]);
+  await memberPage.getByLabel("Project priority (blank to clear)").fill("2.75");
+  await memberPage.locator("dialog").getByRole("button",{name:"Apply"}).click();
+  await expect(memberPage.locator("dialog")).not.toBeVisible();
+  for (const id of [ownId,secondId]) {
+    assert.equal((await (await external.request.get(origin + "/api/issues/" + id)).json()).issue.project_priority,"2.75");
+  }
   await memberPage.goto(origin + "/?q=Maintainer+verification+flow");
-  const inline = memberPage.locator("form.priority-edit").first();
+  const inline = memberPage.locator('form.priority-edit[data-issue="' + ownId + '"]');
   await inline.locator("input").fill("10.5");
   await inline.getByRole("button", { name: "Save" }).click();
   await expect

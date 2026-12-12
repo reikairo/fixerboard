@@ -8,6 +8,7 @@ import {
   batch,
   detail,
   listIssues,
+  resolveSelection,
 } from "../src/issues.ts";
 import { backlog, indexCoverage, saveVectors, similar } from "../src/search.ts";
 import { signedMessage, authenticateMachine } from "../src/machine.ts";
@@ -413,4 +414,49 @@ test("maintainer proposals keep original issue data and require independent, rev
     note: "Same call site",
   });
   assert.equal((await detail(db, owner, id)).issue.resolution, "duplicate");
+});
+
+test("selection round trips beyond one page, including duplicate source keys and restricted projects", async () => {
+  const { id: first } = await create("First visible");
+  const { id: hidden } = await create("Hidden");
+  await act(owner, hidden, "visibility", { visible: false });
+  const [original] = await db.rows("SELECT source_id FROM tracker_issues WHERE id=$1", [first]);
+  await db.rows("INSERT INTO tracker_projects(name) VALUES('Another selection project')");
+  const [foreign] = await db.rows("INSERT INTO tracker_issues(project,source_id,title,description) VALUES('Another selection project',$1,'Foreign','') RETURNING id", [original.source_id]);
+  const imported = await db.rows(`INSERT INTO tracker_issues(project,source_id,title,description)
+    SELECT $1,'ROUND-' || n,'Round trip','' FROM generate_series(1,65) n RETURNING id`, [project]);
+  const refs = [first, foreign.id, ...imported.map(i => i.id)].map(String);
+  const exported = await resolveSelection(db, owner, refs);
+  assert.equal(exported.issues.length, refs.length);
+  assert.equal(exported.issues[0].identifier, "#" + first);
+  assert.deepEqual(await resolveSelection(db, owner, exported.issues.map(i => i.identifier.toLowerCase())), exported);
+  assert.deepEqual((await resolveSelection(db, owner, [original.source_id])).ambiguous, [original.source_id]);
+  const limited = await resolveSelection(db, guest, [String(first),original.source_id,String(hidden),String(foreign.id),"NO-1"]);
+  assert.deepEqual(limited.issues, [{ id:first, identifier:original.source_id }]);
+  assert.deepEqual(limited.missing, ["NO-1"]);
+  assert.deepEqual(limited.denied, ["#" + hidden, "#" + foreign.id]);
+});
+
+test("bulk edits preserve other fields and apply maintainer permissions to every issue atomically", async () => {
+  const a = await create("A title"), b = await create("B title");
+  const ids = [a.id, b.id];
+  const [account] = await db.rows("INSERT INTO tracker_maintainers(project,name) VALUES($1,'Batch maintainer') RETURNING id", [project]);
+  const maintainer = { ...account, name:"Batch maintainer", project, role:"maintainer" };
+  await batch(db, one, {action:"setField", field:"component", value:"Delivery", ids});
+  for (const issue of [a,b]) {
+    const {issue: row} = await detail(db, one, issue.id);
+    assert.equal(row.component,"Delivery");
+    assert.equal(row.description, row.title + " details");
+  }
+  for (const priority of ["1.75","0",null]) {
+    await batch(db, maintainer, {action:"priority", priority, ids});
+    for (const id of ids) assert.equal((await detail(db,owner,id)).issue.project_priority, priority);
+  }
+  await act(owner,b.id,"visibility",{visible:false});
+  await assert.rejects(batch(db,maintainer,{action:"priority",priority:"5",ids}),{status:404});
+  assert.equal((await detail(db,owner,a.id)).issue.project_priority,null);
+  await assert.rejects(batch(db,maintainer,{action:"setField",field:"severity",value:3,ids}),{status:403});
+  await assert.rejects(batch(db,owner,{action:"setField",field:"status",value:"done",ids}),{status:400});
+  await db.rows("DELETE FROM tracker_maintainers WHERE id=$1",[account.id]);
+  await assert.rejects(batch(db,maintainer,{action:"priority",priority:"5",ids:[a.id]}),{status:403});
 });

@@ -38,6 +38,46 @@ export async function listComponents(q: Query, v: Viewer, byProject: boolean) {
   return byProject ? rows : rows.map((row) => row.component);
 }
 
+// Accept the same public keys that the list displays. Numeric row IDs also
+// identify imported issues whose source key occurs in more than one project.
+export async function resolveSelection(q: Query, viewer: Viewer, input: unknown) {
+  check(Array.isArray(input), "Expected a list of issue IDs");
+  const keys = [...new Set(input.map(value => {
+    const key = str(value, 200).toUpperCase();
+    return /^#?\d+$/.test(key) ? "#" + key.replace(/^#/, "").replace(/^0+(?=\d)/, "") : key;
+  }))];
+  const scope = projectScoped(viewer);
+  const rows = await q.rows(
+    `WITH access AS (
+       SELECT id, source_id, ${scope ? "(project=$2 AND guest_visible)" : "TRUE"} AS allowed
+       FROM tracker_issues
+     ), catalog AS (
+       SELECT *, count(*) FILTER (WHERE allowed) OVER (PARTITION BY source_id) AS copies FROM access
+     ), requested AS (SELECT jsonb_array_elements_text($1::text::jsonb) AS key)
+     SELECT requested.key, CASE WHEN allowed THEN id END AS id,
+            CASE WHEN allowed THEN CASE WHEN copies=1 THEN source_id ELSE '#' || id END END AS identifier
+     FROM catalog CROSS JOIN LATERAL (VALUES (source_id), ('#' || id)) AS refs(key)
+     JOIN requested ON requested.key=refs.key`,
+    scope ? [JSON.stringify(keys), viewer.project] : [JSON.stringify(keys)],
+  );
+  const visible = new Map<string, Row | null>();
+  const restricted = new Set<string>();
+  for (const row of rows) {
+    if (row.id === null) restricted.add(row.key);
+    else visible.set(row.key, visible.has(row.key) ? null : row);
+  }
+  const issues = new Map<number, Row>();
+  const missing: string[] = [], denied: string[] = [], ambiguous: string[] = [];
+  for (const key of keys) {
+    const row = visible.get(key);
+    if (row === null) ambiguous.push(key);
+    else if (row) issues.set(row.id, { id: row.id, identifier: row.identifier });
+    else if (restricted.has(key)) denied.push(key);
+    else missing.push(key);
+  }
+  return { issues: [...issues.values()], missing, denied, ambiguous };
+}
+
 export async function listIssues(q: Query, v: Viewer, input: URLSearchParams, ids?: number[], encodeQuery?: (term: string) => Promise<number[]>) {
   const args: Params = [],
     where: string[] = [];
@@ -230,6 +270,16 @@ export async function change(q: Query, m: Member | Maintainer, id: number, d: Ro
       event: await event(q, id, by, "comment", body, m.role === "maintainer" || d.visible === undefined || d.visible === true),
     };
   }
+  if (d.action === "setField") {
+    const field = d.field;
+    check(["title", "description", "component", "severity", "version"].includes(field), "Unsupported issue field");
+    const value = field === "severity" ? integer(d.value, 3, 0)
+      : str(d.value, field === "description" ? 200000 : field === "title" ? 500 : 120,
+          field === "description" || field === "title");
+    if (old[field] === value) return { ok: true };
+    await q.rows("UPDATE tracker_issues SET " + field + "=$2 WHERE id=$1", [id, value]);
+    return { event: await event(q, id, by, "edited", JSON.stringify({previous: {[field]: old[field]}})) };
+  }
   if (d.action === "edit") {
     const title = str(d.title, 500),
       description = str(d.description, 200000),
@@ -421,21 +471,35 @@ async function classifyBatch(db: Database, member: Member, items: unknown) {
     return { updated, unchanged: rows.length - updated };
   });
 }
-export async function batch(db: Database, m: Member, d: Row) {
-  if (d.action === "classify") return classifyBatch(db, m, d.items);
+export async function batch(db: Database, m: Member | Maintainer, d: Row) {
+  if (m.role === "maintainer") {
+    check(["priority", "take", "question", "link"].includes(d.action), "Team access required", 403);
+  } else if (d.action === "classify") return classifyBatch(db, m, d.items);
   check(
     Array.isArray(d.ids) && d.ids.length > 0 && d.ids.length <= 1000,
     "Select 1 to 1,000 issues",
   );
   check(
-    ["iteration", "assign", "visibility"].includes(d.action),
+    ["iteration", "assign", "visibility", "setField", "priority", "reviewer", "take", "question", "link"].includes(d.action),
     "Unsupported bulk action",
   );
   const ids = [...new Set<number>(d.ids.map((v: unknown) => integer(v)))].sort(
     (a, b) => a - b,
   );
   return db.transaction(async (q) => {
-    for (const id of ids) await change(q, m, id, d);
+    if (m.role === "maintainer") {
+      const accounts = await q.rows("SELECT id FROM tracker_maintainers WHERE id=$1 AND project=$2 FOR SHARE", [m.id, m.project]);
+      check(accounts.length, "Maintainer access has been revoked", 403);
+    }
+    let update = d;
+    if (d.action === "iteration" && d.newName) {
+      const [row] = await q.rows(
+        "INSERT INTO tracker_iterations(project,name) VALUES($1,$2) ON CONFLICT(project,name) DO UPDATE SET name=excluded.name RETURNING id",
+        [str(d.project), str(d.newName, 120)],
+      );
+      update = { ...d, iteration: row.id };
+    }
+    for (const id of ids) await change(q, m, id, update);
     return { updated: ids.length };
   });
 }

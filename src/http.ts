@@ -13,6 +13,7 @@ import {
   detail,
   event,
   listIssues,
+  resolveSelection,
   listComponents,
 } from "./issues.ts";
 import {
@@ -204,6 +205,17 @@ export function server(db: Database, config: Config) {
         });
         return res.end(Buffer.from(f.content, "base64"));
       }
+      if (path === "/api/issues/resolve" && post)
+        return send(await resolveSelection(db, v, body(req, raw).references));
+      if (path === "/api/issues/selected" && post) {
+        const { ids } = body(req, raw);
+        check(Array.isArray(ids), "Expected selected issue IDs");
+        return send(await listIssues(db, v, url.searchParams, ids.map((id: unknown) => integer(id)), config.encodeQuery));
+      }
+      if (path === "/api/batch" && post) {
+        check(v.role !== "guest", "Read-only access", 403);
+        return send(await batch(db, v, body(req, raw)));
+      }
       if (match && post && v.role === "maintainer") {
         const actor = v;
         const data = body(req, raw);
@@ -249,10 +261,6 @@ export function server(db: Database, config: Config) {
         return send({ model, documents: await backlog(db) });
       check(post, "Not found", 404);
       const d = body(req, raw);
-      if (path === "/api/issues/selected") {
-        check(Array.isArray(d.ids), "Expected selected issue IDs");
-        return send(await listIssues(db, member, url.searchParams, d.ids.map((id: unknown) => integer(id)), config.encodeQuery));
-      }
       if (path === "/api/embeddings" && agentOnly) {
         check(d.model === model, "Embedding model does not match");
         return send(await db.transaction((q) => saveVectors(q, d.items)));
@@ -269,7 +277,6 @@ export function server(db: Database, config: Config) {
           await db.transaction((q) => createIssue(q, member, d)),
           201,
         );
-      if (path === "/api/batch") return send(await batch(db, member, d));
       if (path === "/api/github") {
         const { url: canonical } = issueURL(d.url);
         const project = str(d.project);
