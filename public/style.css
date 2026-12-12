@@ -768,7 +768,7 @@ button.primary:focus-visible {
   }
 }
 
-.priority-value {
+.inline-value {
   min-width: 2rem;
   min-height: 2rem;
   padding: .15rem .3rem;
@@ -778,7 +778,13 @@ button.primary:focus-visible {
   font: inherit;
   font-variant-numeric: tabular-nums;
 }
-.priority-value:hover { text-decoration: underline; }
+.inline-value:hover { text-decoration: underline; }
 .priority-cell input { width: 5.5rem; }
-.priority-cell input[aria-busy] { cursor: progress; }
-.priority-cell [role=alert] { display: block; }
+.inline-control[aria-busy] { cursor: progress; }
+[data-inline] [role=alert] { display: block; }
+
+.inline-value { text-align: start; overflow-wrap: anywhere; }
+.editable-description { cursor: text; }
+.editable-description:is(:hover, :focus-visible) { outline: 1px dashed currentColor; outline-offset: 2px; }
+[data-inline="description"] textarea { width: 100%; min-height: 12rem; resize: vertical; }
+.inline-control { max-width: 100%; }

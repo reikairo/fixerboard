@@ -423,7 +423,12 @@ export function server(db: Database, config: Config) {
             }),
           );
         }
-        return send(await db.transaction((q) => change(q, member, id, d)));
+        return send(await db.transaction(async q => {
+          const result = await change(q, member, id, d);
+          if (!d.returnRevision) return result;
+          const [row] = await q.rows("SELECT revision FROM tracker_issues WHERE id=$1", [id]);
+          return { ...result, revision: row.revision };
+        }));
       }
       if (path === "/api/iterations") {
         const project = str(d.project),

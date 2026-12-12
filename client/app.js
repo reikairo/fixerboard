@@ -48,8 +48,9 @@ let me,
   filter,
   selection = new Set();
 let activeList, viewRequest;
-const priorityWrites = new Set();
-let priorityVersion = 0;
+const inlineWrites = new Set();
+const issueWrites = new WeakMap();
+let inlineVersion = 0;
 let displayedUrl = location.href, displayedState = history.state;
 const authorized = () => me && (me.role === "owner" || me.role === "agent");
 const collaborator = () => me && me.role !== "guest";
@@ -476,12 +477,12 @@ function watchIndexCoverage(element, signal) {
 }
 async function fetchList(query, signal) {
   while (true) {
-    if (priorityWrites.size) await Promise.allSettled(priorityWrites);
-    const version = priorityVersion;
+    if (inlineWrites.size) await Promise.allSettled(inlineWrites);
+    const version = inlineVersion;
     const page = query.get("view") === "selected"
       ? await api("issues/selected?" + query, { ids: [...selection] }, signal)
       : await api("issues?" + query, undefined, signal);
-    if (version !== priorityVersion || priorityWrites.size) continue;
+    if (version !== inlineVersion || inlineWrites.size) continue;
     const last = Math.max(1, Math.ceil(page.total / 50));
     if (page.page <= last) return page;
     query.set("page", String(last));
@@ -802,8 +803,8 @@ function list({ params, key, result, componentsFor, components }) {
     query.set("page", String(number));
     navigateList(query, { control });
   }
-  let priorityOrderDirty = false;
-  async function navigateList(query, { path = location.pathname, control, fromHistory = false, reset = false, priorityRefresh = false } = {}) {
+  let listDirty = false;
+  async function navigateList(query, { path = location.pathname, control, fromHistory = false, reset = false, editRefresh = false } = {}) {
     const leavingSelection = shouldLeaveSelection(query);
     if (leavingSelection) {
       const previous = selectionReturnList();
@@ -823,7 +824,7 @@ function list({ params, key, result, componentsFor, components }) {
       const requested = query.toString();
       const next = await fetchList(query, controller.signal);
       if (controller.signal.aborted) return;
-      if (priorityRefresh && app.querySelector(".priority-cell input")) return;
+      if (editRefresh && app.querySelector("[data-inline] .inline-control")) return;
       const applied = query.toString();
       const href = path + (applied ? "?" + applied : "");
       const state = { issueQuery: applied };
@@ -841,7 +842,7 @@ function list({ params, key, result, componentsFor, components }) {
       params = query;
       filter = params;
       result = next;
-      priorityOrderDirty = false;
+      listDirty = false;
       lastPage = Math.max(1, Math.ceil(next.total / 50));
       if (!control) {
         if (formRevision === submittedRevision) syncFilters();
@@ -854,13 +855,15 @@ function list({ params, key, result, componentsFor, components }) {
           localStorage.setItem(key, settings.toString());
         }
       }
+      const restoreFocus = editRefresh ? inlineFocus() : null;
       rowEvents.abort();
       rowEvents = new AbortController();
       table.tBodies[0].innerHTML = issueRows(result.rows);
       document.querySelector("#nav .nav-count").textContent = result.total;
       document.body.style.minHeight = "";
       window.removeEventListener("scroll", releaseScrollRoom);
-      bindIssueRows(rowEvents.signal);
+      bindIssueRows(result.rows, rowEvents.signal);
+      restoreFocus?.();
       updatePagers();
       updateListSelection();
       if (control && !control.closest(".list-controls")) {
@@ -891,11 +894,13 @@ function list({ params, key, result, componentsFor, components }) {
   const coverage = app.querySelector("#index-coverage");
   if (coverage) watchIndexCoverage(coverage, lifetime.signal);
   activeList = {
-    priorityEdited(changed) {
-      if (changed && sortOrder(params).some(key => ["priority", "updated"].includes(key.replace(/^-/, ""))))
-        priorityOrderDirty = true;
-      if (priorityOrderDirty && !pending && !viewRequest && !app.querySelector(".priority-cell input"))
-        navigateList(new URLSearchParams(params), { fromHistory: true, priorityRefresh: true });
+    fieldEdited(field) {
+      const sortKey = field === "project_priority" ? "priority" : field;
+      const affectsRows = field === "assignee" || params.has(field) || params.has("q") ||
+        sortOrder(params).some(key => [sortKey, "updated"].includes(key.replace(/^-/, "")));
+      if (field && affectsRows) listDirty = true;
+      if (listDirty && !pending && !viewRequest && !app.querySelector("[data-inline] .inline-control"))
+        navigateList(new URLSearchParams(params), { fromHistory: true, editRefresh: true });
     },
     selectionChanged() {
       const query = pending?.query ?? params;
@@ -927,7 +932,7 @@ function list({ params, key, result, componentsFor, components }) {
       }
       saveListSelection();
     };
-  bindIssueRows(rowEvents.signal);
+  bindIssueRows(result.rows, rowEvents.signal);
   updateListSelection();
   pinColumnHeadings(table, lifetime.signal);
   if (!restoreListPosition()) window.scrollTo(0, 0);
@@ -957,13 +962,11 @@ function issueRows(rows) {
         '"><summary>Description and evidence</summary><div class="issue-description">' +
         '<div class="description-status loading-indicator" role="status" hidden>Loading description…</div><div class="prose"></div>' +
         '<button type="button" class="close-description">Close description</button></div></details></td><td>' +
-        esc(r.component || "—") +
-        "</td><td>" + esc(r.bug_type || "—") +
+        issueValue(r, "component") +
+        "</td><td>" + issueValue(r, "bug_type") +
         "</td><td>" +
-        esc(levels[r.severity]) +
-        (collaborator() ? '</td><td class="priority-cell" data-issue="' + r.id + '">' +
-          '<button type="button" class="priority-value" data-source="' + esc(r.source_id) + '" aria-label="' +
-          esc(priorityLabel(r.source_id, r.project_priority)) + '">' + esc(r.project_priority ?? "—") + '</button>' : "") +
+        issueValue(r, "severity") +
+        (collaborator() ? '</td><td class="priority-cell" data-issue="' + r.id + '">' + issueValue(r, "project_priority") : "") +
         '</td><td><span class="badge ' +
         esc(r.status) +
         '">' +
@@ -971,14 +974,14 @@ function issueRows(rows) {
         "</span></td>" +
         (authorized()
           ? "<td>" +
-            esc(r.assignee || "—") +
+            issueValue(r, "assignee") +
             (r.next_step
               ? '<div class="list-note">' + esc(r.next_step) + "</div>"
               : "") +
             "</td>"
           : "") +
         "<td>" +
-        esc(r.version || "—") +
+        issueValue(r, "version") +
         "</td></tr>",
     )
     .join("");
@@ -989,31 +992,110 @@ function saveListSelection() {
   updateListSelection();
   activeList?.selectionChanged();
 }
-function priorityLabel(source, value) {
-  return "Edit project priority for " + source + ": " + (value ?? "unset");
+const fieldLabels = {
+  description: "Description", component: "Component", severity: "Severity",
+  bug_type: "Bug type", version: "Version", project_priority: "Project priority",
+  iteration_id: "Iteration", assignee: "Assignee", verifier: "Reviewer", guest_visible: "Guest visibility",
+};
+function canEditField(r, key) {
+  if (key === "project_priority" || key === "bug_type") return collaborator();
+  if (key === "guest_visible") return me.role === "owner";
+  if (key === "assignee" || key === "verifier") return me.role === "owner" && !r.withdrawn && r.status !== "done";
+  return authorized();
 }
-function editPriority(cell, button) {
-  const previous = button.textContent === "—" ? "" : button.textContent;
-  const input = document.createElement("input");
+function fieldDisplay(r, key) {
+  if (key === "severity") return levels[r.severity];
+  if (key === "guest_visible") return r.guest_visible ? "Visible to guests" : "Team only";
+  if (key === "iteration_id") return iterations.find(i => String(i.id) === String(r.iteration_id))?.name || "—";
+  return r[key] === "" || r[key] == null ? "—" : String(r[key]);
+}
+function issueValue(r, key) {
+  const description = key === "description";
+  const display = description ? (renderMarkdown(r.description) || "—") : esc(fieldDisplay(r, key));
+  if (!canEditField(r, key)) return display;
+  const attrs = ' data-inline="' + key + '" data-issue="' + esc(r.id) + '"';
+  const label = ' aria-label="' + esc("Edit " + fieldLabels[key].toLowerCase() + " for " + r.source_id) + '"';
+  if (description) return '<div' + attrs + '><div class="editable-description" role="button" tabindex="0"' + label + '>' + display + '</div></div>';
+  const cls = key === "project_priority" ? "inline-value priority-value" : "inline-value";
+  return '<span' + attrs + '><button type="button" class="' + cls + '"' + label + '>' + display + '</button></span>';
+}
+function fieldRequest(key, value) {
+  switch (key) {
+    case "project_priority": return { action: "priority", priority: value || null };
+    case "assignee": return { action: "assign", assignee: value };
+    case "verifier": return { action: "reviewer", name: value };
+    case "guest_visible": return { action: "visibility", visible: value === "true" };
+    case "iteration_id": return { action: "iteration", iteration: value || null };
+    default: return { action: "setField", field: key, value };
+  }
+}
+function bindFields(root, rows) {
+  const issues = new Map(rows.map(r => [String(r.id), r]));
+  for (const cell of root.querySelectorAll("[data-inline]")) {
+    const r = issues.get(cell.dataset.issue);
+    const key = cell.dataset.inline;
+    const button = cell.firstElementChild;
+    button.onclick = event => {
+      if (event.target.closest("a") || (key === "description" && !window.getSelection().isCollapsed)) return;
+      editField(cell, button, r, key);
+    };
+    if (key === "description") button.onkeydown = event => {
+      if (event.target === button && ["Enter", " "].includes(event.key)) {
+        event.preventDefault();
+        editField(cell, button, r, key);
+      }
+    };
+  }
+}
+function saveInline(r, data) {
+  if (r.revision == null) return api("issues/" + r.id, data);
+  // Preserve optimistic locking when the next field blurs before the previous write returns.
+  const prior = issueWrites.get(r) || Promise.resolve();
+  const request = prior.catch(() => {}).then(async () => {
+    const saved = await api("issues/" + r.id, { ...data, revision: r.revision, returnRevision: true });
+    r.revision = saved.revision;
+    return saved;
+  });
+  issueWrites.set(r, request);
+  return request;
+}
+function editField(cell, button, r, key) {
+  const previous = String(r[key] ?? "");
+  let choices;
+  if (key === "severity") choices = levels.map((name, i) => [String(i), name]);
+  if (key === "guest_visible") choices = [["false", "Team only"], ["true", "Visible to guests"]];
+  if (key === "iteration_id") choices = [["", "—"], ...iterations.filter(i => i.project === r.project).map(i => [i.id, i.name])];
+  const input = document.createElement(choices ? "select" : key === "description" ? "textarea" : "input");
+  if (choices) for (const [value, label] of choices) input.add(new Option(label, value));
+  input.className = "inline-control";
   input.value = previous;
-  input.inputMode = "decimal";
-  input.maxLength = 80;
-  input.setAttribute("aria-label", "Project priority for " + button.dataset.source);
-  button.replaceWith(input);
+  if (key === "project_priority") input.inputMode = "decimal";
+  input.setAttribute("aria-label", fieldLabels[key] + " for " + r.source_id);
+  cell.replaceChildren(input);
+  if (key === "bug_type" || key === "component") {
+    const list = document.createElement("datalist");
+    list.id = "options-" + key + "-" + r.id;
+    input.setAttribute("list", list.id);
+    cell.append(list);
+    if (key === "bug_type") suggestBugTypes(input, () => r.project);
+    else api("components?group=project").then(rows => {
+      list.replaceChildren(...rows.filter(item => item.project === r.project).map(item => new Option(item.component)));
+    }).catch(notice);
+  }
   input.focus();
-  input.select();
-
-  function finish(value) {
-    button.textContent = value ?? "—";
-    button.setAttribute("aria-label", priorityLabel(button.dataset.source, value));
+  if (input.select && key !== "description") input.select();
+  let saving = false;
+  function finish() {
+    if (key === "description") button.innerHTML = renderMarkdown(r.description) || "—";
+    else button.textContent = fieldDisplay(r, key);
     cell.replaceChildren(button);
   }
   input.onkeydown = event => {
-    if (event.isComposing) return;
-    if (event.key === "Enter") {
+    if (event.isComposing || saving) return;
+    if (event.key === "Enter" && key !== "description") {
       event.preventDefault();
       input.blur();
-    } else if (event.key === "Escape" && !input.readOnly) {
+    } else if (event.key === "Escape") {
       event.preventDefault();
       input.value = previous;
       input.blur();
@@ -1021,29 +1103,34 @@ function editPriority(cell, button) {
     }
   };
   input.onblur = async () => {
-    if (input.readOnly) return;
+    if (saving) return;
     const value = input.value.trim();
     if (value === previous) {
-      finish(previous || null);
-      activeList?.priorityEdited(false);
+      finish();
+      fieldEditFinished(cell, false);
       return;
     }
-    input.readOnly = true;
+    saving = true;
+    if (choices) input.disabled = true;
+    else input.readOnly = true;
     input.setAttribute("aria-busy", "true");
     input.removeAttribute("aria-invalid");
-    const request = api("issues/" + cell.dataset.issue, { action: "priority", priority: value || null });
-    priorityWrites.add(request);
+    const request = saveInline(r, fieldRequest(key, value));
+    inlineWrites.add(request);
     try {
       const saved = await request;
-      priorityVersion++;
-      finish(saved.project_priority);
-      if (cell.isConnected) activeList?.priorityEdited(true);
+      inlineVersion++;
+      if (key === "project_priority") r[key] = saved.project_priority;
+      else if (key === "guest_visible") r[key] = value === "true";
+      else r[key] = value;
+      finish();
+      fieldEditFinished(cell, true);
     } catch (err) {
       if (!cell.isConnected) return notice(err);
       let message = cell.querySelector("[role=alert]");
       if (!message) {
         message = document.createElement("small");
-        message.id = "priority-error-" + cell.dataset.issue;
+        message.id = "edit-error-" + key + "-" + r.id;
         message.setAttribute("role", "alert");
         cell.append(message);
       }
@@ -1051,15 +1138,37 @@ function editPriority(cell, button) {
       input.setAttribute("aria-describedby", message.id);
       input.setAttribute("aria-invalid", "true");
     } finally {
-      priorityWrites.delete(request);
-      input.readOnly = false;
+      inlineWrites.delete(request);
+      saving = false;
+      if (choices) input.disabled = false;
+      else input.readOnly = false;
       input.removeAttribute("aria-busy");
     }
   };
 }
-function bindIssueRows(signal) {
-  for (const button of app.querySelectorAll(".priority-value"))
-    button.onclick = () => editPriority(button.closest(".priority-cell"), button);
+function inlineFocus() {
+  const cell = document.activeElement?.closest("[data-inline]");
+  if (!cell) return;
+  const { issue, inline } = cell.dataset;
+  return () => app.querySelector('[data-issue="' + CSS.escape(issue) + '"][data-inline="' + inline + '"]')
+    ?.firstElementChild?.focus({ preventScroll: true });
+}
+function fieldEditFinished(cell, changed) {
+  if (!cell.isConnected) return;
+  if (activeList) return activeList.fieldEdited(changed ? cell.dataset.inline : null);
+  const page = current;
+  if (changed) page.inlineDirty = true;
+  if (!page.inlineDirty || app.querySelector(".inline-control")) return;
+  const version = inlineVersion;
+  api("issues/" + page.issue.id).then(data => {
+    if (current !== page || inlineVersion !== version || app.querySelector(".inline-control") || viewRequest) return;
+    const restoreFocus = inlineFocus();
+    renderIssue(data);
+    restoreFocus?.();
+  }).catch(notice);
+}
+function bindIssueRows(rows, signal) {
+  bindFields(app, rows);
   app.querySelectorAll("input[data-id]").forEach(
     (c) =>
       (c.onchange = () => {
@@ -1142,7 +1251,8 @@ function bindIssueRows(signal) {
           descriptionRequest = api("issues/" + el.dataset.issue, undefined, signal);
           const r = await descriptionRequest;
           if (signal.aborted) return;
-          prose.innerHTML = renderMarkdown(r.issue.description);
+          prose.innerHTML = issueValue(r.issue, "description");
+          bindFields(prose, [r.issue]);
           el.dataset.loaded = "1";
         } catch (e) {
           if (!signal.aborted) notice(e);
@@ -1273,7 +1383,7 @@ async function visit(target, fromHistory = false) {
   if (pageStatus.hidden) pageStatus.textContent = issue ? "Loading issue…" : "Loading issues…";
   const hideLoading = showPageLoading();
   try {
-    if (issue && priorityWrites.size) await Promise.allSettled(priorityWrites);
+    if (issue && inlineWrites.size) await Promise.allSettled(inlineWrites);
     const data = issue ? await api("issues/" + issue[1], undefined, request.signal)
       : await prepareList(target, state, request.signal);
     if (request.signal.aborted) return;
@@ -1341,6 +1451,14 @@ async function refreshIssue(id) {
   const data = await api("issues/" + id);
   if (current?.issue.id === id) renderIssue(data);
 }
+function editHistory(body) {
+  const { previous } = JSON.parse(body);
+  if ("description" in previous)
+    return '<details><summary>Description edited · previous version</summary><div class="prose">' +
+      renderMarkdown(previous.description) + "</div></details>";
+  const [key] = Object.keys(previous);
+  return '<p>' + esc((fieldLabels[key] || "Issue") + " edited") + '</p>';
+}
 function renderIssue(data) {
   current = data;
   const { issue: r, history: events, snapshots } = current;
@@ -1359,6 +1477,7 @@ function renderIssue(data) {
       "</div>"
     : "";
   const kv = (k, v) => "<dt>" + k + "</dt><dd>" + esc(v || "—") + "</dd>";
+  const editable = key => "<dt>" + fieldLabels[key] + "</dt><dd>" + issueValue(r, key) + "</dd>";
   app.innerHTML =
     backList() +
     '<div class="titlebar"><div><p class="key">' +
@@ -1368,7 +1487,7 @@ function renderIssue(data) {
     '</p><h1 tabindex="-1">' +
     esc(r.title) +
     '</h1></div></div><div class="detail"><div><section class="card"><h3>Description</h3><div class="prose">' +
-    renderMarkdown(r.description) +
+    issueValue(r, "description") +
     "</div>" +
     buttons +
     "</section>" +
@@ -1390,10 +1509,7 @@ function renderIssue(data) {
                   (e.guest_visible ? "Visible to guests" : "Team") +
                   "</span>"
                 : "") +
-              (e.kind === "edited"
-                ? '<details><summary>Description edited · previous version</summary><div class="prose">' +
-                  renderMarkdown(JSON.parse(e.body).previous.description) +
-                  "</div></details>"
+              (e.kind === "edited" ? editHistory(e.body)
                 : e.kind === "file"
                   ? '<p><a href="/api/files/' +
                     e.id +
@@ -1460,33 +1576,13 @@ function renderIssue(data) {
     "</section></div>" +
     '<aside class="card"><dl class="kv">' +
     kv("Status", r.withdrawn ? "Withdrawn" : statusName[r.status]) +
-    kv("Severity", levels[r.severity]) +
-    kv("Component", r.component) +
-    kv("Bug type", r.bug_type) +
-    kv("Version", r.version) +
-    (internal
-      ? kv("Assignee", r.assignee) + kv("Next step", r.next_step)
-      : "") +
+    editable("severity") + editable("component") + editable("bug_type") + editable("version") +
+    (internal ? editable("assignee") + kv("Next step", r.next_step) + editable("iteration_id") : "") +
+    (me.role === "owner" ? editable("guest_visible") : "") +
     "</dl>" +
-    (internal && r.iteration_id
-      ? '<p><a href="/iterations/' +
-        r.iteration_id +
-        '">' +
-        esc(
-          iterations.find((i) => String(i.id) === String(r.iteration_id))
-            ?.name || "Iteration",
-        ) +
-        "</a></p>"
-      : "") +
-    (me.role === "owner"
-      ? "<h2>Guest access</h2><p>" +
-        (r.guest_visible
-          ? "Anyone with a project share link can view this issue."
-          : "Only the team can view this issue.") +
-        "</p>" +
-        btn(r.guest_visible ? "Hide from guests" : "Share with guests", "visibility")
-      : "") +
+    (internal && r.iteration_id ? '<a href="/iterations/' + esc(r.iteration_id) + '">Open iteration</a>' : "") +
     "</aside></div>";
+  bindFields(app, [r]);
 }
 function projectWork(r) {
   if (!collaborator()) return "";
@@ -1500,7 +1596,6 @@ function projectWork(r) {
     r.resolution === "duplicate" ? "Duplicate" : "",
   ].filter(Boolean);
   const actions = [];
-  if (me.role === "maintainer") actions.push(btn("Edit bug type", "bugType"));
   if (open) {
     if (r.project_state !== "review")
       actions.push(
@@ -1522,19 +1617,13 @@ function projectWork(r) {
         btn("Return for work", "return"),
       );
     if (reviewer) actions.push(btn("Close as duplicate", "duplicate"));
-    if (me.role === "owner") actions.push(btn("Assign reviewer", "reviewer"));
   }
   return (
     '<h2>Project work</h2><section class="card"><p>' +
     esc(info.join(" · ")) +
     "</p><p>Project priority: " +
-    esc(r.project_priority ?? "Unset") +
-    " " +
-    btn("Edit priority", "priority") +
-    "</p>" +
-    (authorized() && r.verifier
-      ? "<p>Reviewer: " + esc(r.verifier) + "</p>"
-      : "") +
+    issueValue(r, "project_priority") + "</p>" +
+    (authorized() ? "<p>Reviewer: " + issueValue(r, "verifier") + "</p>" : "") +
     '<div class="actions">' +
     actions.join(" ") +
     "</div></section>"
@@ -1631,11 +1720,13 @@ function projectList() {
     "</tbody></table></div>";
 }
 async function mutate(action, params = {}) {
-  const id = current.issue.id;
+  const issue = current.issue;
+  const id = issue.id;
+  await issueWrites.get(issue)?.catch(() => {});
   await api("issues/" + id, {
     action,
     ...params,
-    revision: current.issue.revision,
+    revision: issue.revision,
   });
   await refreshIssue(id);
 }
@@ -1796,8 +1887,6 @@ async function route(action) {
       visible: !s.guest_visible,
     });
   }
-  if (key === "visibility")
-    return mutate(key, { visible: !current.issue.guest_visible });
   if (["claim", "reopen", "take"].includes(key)) return mutate(key);
   if (key === "unlink") {
     const link = current.links[Number(arg)];
@@ -1815,36 +1904,6 @@ async function route(action) {
         field("note", "Note (optional)"),
       "Link",
       (d) => mutate("link", d),
-    );
-  if (key === "bugType") {
-    const form = modal("Edit bug type", bugTypeInput("value", current.issue.bug_type, "edit-bug-types"),
-      "Save", ({value}) => mutate("setField", {field: "bug_type", value}));
-    suggestBugTypes(form.elements.value, () => current.issue.project);
-    form.elements.value.focus();
-    return;
-  }
-  if (key === "priority")
-    return modal(
-      "Project priority",
-      field(
-        "priority",
-        "Priority (blank to clear)",
-        current.issue.project_priority ?? "",
-        'inputmode="decimal"',
-      ),
-      "Save",
-      (d) => mutate(key, d),
-    );
-  if (key === "reviewer")
-    return modal(
-      "Assign a trusted reviewer",
-      field(
-        "name",
-        "Internal agent name (blank for owner only)",
-        current.issue.verifier,
-      ),
-      "Save",
-      (d) => mutate(key, d),
     );
   if (key === "question" || key === "suggest")
     return modal(

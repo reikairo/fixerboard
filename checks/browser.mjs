@@ -169,6 +169,26 @@ try {
   await expect(prose.locator("li strong")).toHaveText("Observed");
   await expect(prose.locator("li").last()).toHaveText("<i>literal HTML</i>");
   await expect(prose.locator("pre code")).toHaveText("first\nsecond\n");
+  await expect(page.locator("h1 [data-inline]")).toHaveCount(0);
+  const inlineDescription = page.locator('[data-inline="description"]');
+  await inlineDescription.getByRole("button").press("Enter");
+  const draft = inlineDescription.getByRole("textbox");
+  await draft.fill(description + "\n");
+  await draft.press("Enter");
+  await expect(draft).toBeFocused();
+  await draft.fill(description + "\n\n**Second observation**");
+  await draft.press("Tab");
+  await expect(inlineDescription.locator("strong").last()).toHaveText("Second observation");
+  await inlineDescription.getByRole("button").click();
+  await draft.fill(description);
+  await draft.press("Tab");
+  await expect(inlineDescription.getByRole("button")).toBeVisible();
+  const severityCell = page.locator('[data-inline="severity"]');
+  await severityCell.getByRole("button").click();
+  await severityCell.getByRole("combobox").selectOption("3");
+  await severityCell.getByRole("combobox").press("Tab");
+  await expect(severityCell.getByRole("button")).toHaveText("High");
+  await expect(page.locator(".history").getByText("Severity edited")).toBeVisible();
   const issueResponse = await owner.request.get(page.url().replace("/issues/", "/api/issues/"));
   assert.equal((await issueResponse.json()).issue.description, description);
   await page.getByRole("button", { name: "Claim issue" }).click();
@@ -179,12 +199,14 @@ try {
   await shareNote.uncheck();
   await page.getByLabel("Text", { exact: true }).fill("**Internal observation**");
   await page.getByRole("button", { name: "Add" }).click();
-  await expect(page.locator(".history strong")).toHaveText("Internal observation");
-  await page.getByRole("button", { name: "Hide from guests", exact: true }).click();
-  await page.getByRole("button", { name: "Share with guests" }).click();
-  await expect(
-    page.getByRole("button", { name: "Hide from guests", exact: true }),
-  ).toBeVisible();
+  await expect(page.locator(".history > .prose strong").filter({hasText: "Internal observation"})).toBeVisible();
+  const visibility = page.locator('[data-inline="guest_visible"]');
+  for (const [value, label] of [["false", "Team only"], ["true", "Visible to guests"]]) {
+    await visibility.getByRole("button").click();
+    await visibility.getByRole("combobox").selectOption(value);
+    await visibility.getByRole("combobox").press("Tab");
+    await expect(visibility.getByRole("button")).toHaveText(label);
+  }
   const issueURL = page.url();
   await page.getByRole("button", { name: "Attach file" }).click();
   await expect(shareNote).toBeChecked();
@@ -199,6 +221,14 @@ try {
   };
   const publicFile = await uploadFixture("public.txt", {});
   const privateFile = await uploadFixture("team.txt", { visible: false });
+  const detailVersion = page.locator('[data-inline="version"]');
+  await detailVersion.getByRole("button").click();
+  await detailVersion.getByRole("textbox").fill("stale draft");
+  await detailVersion.getByRole("textbox").press("Tab");
+  await expect(detailVersion.getByRole("alert")).toContainText("This issue has changed");
+  await expect(detailVersion.getByRole("textbox")).toHaveValue("stale draft");
+  await detailVersion.getByRole("textbox").press("Escape");
+  await expect(detailVersion.getByRole("button")).toHaveText("v1");
   await page.getByRole("button", { name: "Edit", exact: true }).click();
   await expect(picker).toHaveValue("Search");
   await page.getByRole("button", { name: "Cancel" }).click();
@@ -323,7 +353,7 @@ try {
   const versionCells = page.locator("tbody tr td:last-child");
   await byVersion.click();
   await expect(versionCells).toHaveText(["v1", "v2"]);
-  assert.equal(new URL(page.url()).searchParams.get("page"), null);
+  await expect.poll(() => new URL(page.url()).searchParams.get("page")).toBeNull();
   await byVersion.click();
   await expect(versionCells).toHaveText(["v2", "v1"]);
   await byVersion.click();
@@ -630,7 +660,7 @@ try {
     await firstRow.evaluate(el => window.scrollBy(0, el.getBoundingClientRect().top - 180));
     const before = (await firstRow.boundingBox()).y;
     if (width === 390) await firstSummary.click();
-    else await page.locator("#" + await firstSummary.getAttribute("aria-controls")).getByRole("button").click();
+    else await page.locator("#" + await firstSummary.getAttribute("aria-controls")).getByRole("button", {name: "Close description"}).click();
     await expect(markedRow.getByRole("link")).toHaveText("Pager fixture 1");
     assert(Math.abs((await firstRow.boundingBox()).y - before) < 2);
     await expect(markedRow).toHaveCount(1);
@@ -1104,10 +1134,13 @@ try {
   await secondEditor.press("Tab");
   await expect(priorities).toHaveText(["12", "10.5"]);
   await memberPage.goto(origin + ownPath);
-  await memberPage.getByRole("button",{name:"Edit bug type"}).click();
-  await expect(typeDialog.locator("datalist option[value='Incorrect result']")).toHaveCount(1);
-  await typeDialog.getByLabel("Bug type").fill("Timeout");
-  await typeDialog.getByRole("button",{name:"Save"}).click();
+  const typeCell = memberPage.locator('[data-inline="bug_type"]');
+  await typeCell.getByRole("button").click();
+  await expect(typeCell.locator("datalist option[value='Incorrect result']")).toHaveCount(1);
+  await typeCell.getByRole("combobox").fill("Timeout");
+  await typeCell.getByRole("combobox").press("Tab");
+  await expect(typeCell.getByRole("button")).toHaveText("Timeout");
+  await expect(memberPage.locator("[data-inline=description], [data-inline=severity], [data-inline=title]")).toHaveCount(0);
   await expect(memberPage.locator("aside dd").filter({hasText:"Timeout"})).toBeVisible();
   await memberPage.getByRole("button", { name: "Comment", exact: true }).click();
   await memberPage.getByLabel("Text", { exact: true }).fill("Two paths fixed.");
