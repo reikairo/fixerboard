@@ -55,16 +55,30 @@ function cpuTimes() {
   }
   return { idle, total };
 }
+export async function modelReads(read: (file: string) => Promise<string>) {
+  const dir = "/sys/fs/cgroup/system.slice/fixerboard-embeddings.service";
+  const bytes = [...(await read(dir + "/io.stat")).matchAll(/\brbytes=(\d+)/g)];
+  if (bytes.length) return { source: "cgroup", bytes: bytes.reduce((n, m) => n + Number(m[1]), 0) };
+  // With IOAccounting off, Linux still exposes per-process storage reads.
+  // Only sample the dedicated single-process model service, never an arbitrary PID.
+  const pid = (await read(dir + "/cgroup.procs")).trim();
+  if (!/^[1-9]\d*$/.test(pid)) return null;
+  const count = (await read("/proc/" + pid + "/io")).match(/^read_bytes:\s+(\d+)/m);
+  return count ? { source: pid, bytes: Number(count[1]) } : null;
+}
+export function readDelta(previous: Awaited<ReturnType<typeof modelReads>>, current: Awaited<ReturnType<typeof modelReads>>) {
+  if (!current || !previous || current.source !== previous.source || current.bytes < previous.bytes) return null;
+  return current.bytes - previous.bytes;
+}
 async function hostCounters() {
   const read = (file: string) => readFile(file, "utf8").catch(() => "");
-  const [memory, io] = await Promise.all([
-    read("/proc/meminfo"), read("/sys/fs/cgroup/system.slice/fixerboard-embeddings.service/io.stat"),
+  const [memory, reads] = await Promise.all([
+    read("/proc/meminfo"), modelReads(read),
   ]);
   const available = memory.match(/^MemAvailable:\s+(\d+)/m);
-  const bytes = [...io.matchAll(/\brbytes=(\d+)/g)];
   return {
     ...cpuTimes(), memory: totalmem() - (available ? Number(available[1]) * 1024 : freemem()),
-    reads: bytes.length ? bytes.reduce((n, m) => n + Number(m[1]), 0) : null,
+    reads,
   };
 }
 
@@ -139,8 +153,7 @@ export function statistics(db: Query, now = Date.now) {
       latest = {
         cpu: total > 0 ? Math.max(0, Math.min(100, Math.round(100 * (1 - (current.idle - previous.idle) / total)))) : null,
         memory: current.memory,
-        reads: current.reads !== null && previous.reads !== null && current.reads >= previous.reads
-          ? current.reads - previous.reads : null,
+        reads: readDelta(previous.reads, current.reads),
       };
       sample(minute() - 1).host = latest;
     }

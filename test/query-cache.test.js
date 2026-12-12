@@ -1,9 +1,28 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { queryCache, timing } from "../src/query-cache.ts";
+import { modelReads, readDelta } from "../src/statistics.ts";
 
 const viewer = { role: "owner", name: "Operator" };
 const embedding = [1, ...Array(2559).fill(0)];
+
+test("model disk reads use the service process when IOAccounting is off and skip resets", async () => {
+  const read = (pid, value) => modelReads(async path => {
+    if (path.endsWith("cgroup.procs")) return pid + "\n";
+    if (path === "/proc/" + pid + "/io") return "rchar: 20000\nread_bytes: " + value + "\n";
+    return "";
+  });
+  const a = await read("32", 4096);
+  assert.equal(readDelta(a, await read("32", 12288)), 8192);
+  assert.equal(readDelta(a, await read("32", 4096)), 0);
+  assert.equal(readDelta(a, await read("33", 12288)), null);
+  assert.equal(readDelta(a, await read("32", 0)), null);
+  assert.equal(await read("32\n34", 500), null);
+  assert.equal(await modelReads(async () => ""), null);
+  const group = await modelReads(async () => "8:0 rbytes=4096 wbytes=0\n8:1 rbytes=1024");
+  assert.equal(group.bytes, 5120);
+  assert.equal(readDelta(a, group), null);
+});
 
 test("256 embeddings survive idle time and entry 257 evicts the least recently used", async t => {
   t.mock.timers.enable({ apis: ["Date"], now: 0 });
