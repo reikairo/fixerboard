@@ -336,6 +336,12 @@ tbody tr:last-child td {
   color: #a4eaff;
   text-decoration: none;
 }
+/* Measure the minimum in the same font and weight as the issue title. */
+.finding > a {
+  display: inline-block;
+  min-inline-size: 25ch;
+  max-inline-size: 100%;
+}
 .finding a:hover {
   text-decoration: underline;
 }
@@ -670,9 +676,15 @@ th .column-sort:only-child {
   :root:has(.list-controls) {
     scrollbar-gutter: stable;
   }
-  .table-wrap > table {
+  .table-wrap > table:not(.issue-table) {
     table-layout: fixed;
   }
+  .table-wrap > table > tbody > tr > td {
+    overflow-wrap: anywhere;
+  }
+}
+@container (min-width: 74rem) {
+  .issue-table { table-layout: fixed; }
   /* The issue title takes the remaining space, including columns omitted for guests. */
   th:has(> [data-sort="source"]) {
     white-space: normal;
@@ -704,9 +716,6 @@ th .column-sort:only-child {
   th:has(> [data-sort="version"]) {
     width: 10%;
   }
-  .table-wrap > table > tbody > tr > td {
-    overflow-wrap: anywhere;
-  }
 }
 @media (max-width: 640px) {
   .table-wrap {
@@ -737,7 +746,7 @@ th .column-sort:only-child {
     overflow-wrap: break-word;
   }
 }
-@media (width < 900px) {
+@container (width < 74rem) {
   .issue-table {
     --column-padding: clamp(2px, calc(2vw - 10px), 6px);
   }
@@ -747,7 +756,6 @@ th .column-sort:only-child {
   }
   .issue-table th:has(.column-sort:only-child) { padding: 0; }
   .issue-table th { white-space: normal; }
-  .issue-table .finding { min-width: 6.5rem; }
   .issue-table td { overflow-wrap: anywhere; }
   .issue-table .badge { white-space: normal; }
   .issue-table .inline-value { max-width: 100%; padding-inline: 0; }

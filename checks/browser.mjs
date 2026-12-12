@@ -321,7 +321,7 @@ try {
   const headings = page.locator(".table-wrap thead");
   const priorityHeading = headings.getByRole("button", { name: "Sort by Project priority" });
   const gutters = new Map();
-  for (const width of [1440, 1140, 1000, 900, 899, 800, 768, 750, 641, 640, 550, 500, 390]) {
+  for (const width of [1440, 1220, 1210, 1140, 1000, 900, 899, 800, 768, 750, 700, 641, 640, 550, 500, 390, 320]) {
     await page.setViewportSize({ width, height: 940 });
     const layout = await priorityHeading.evaluate(button => {
       const wordBounds = Array.from(button.childNodes)
@@ -332,7 +332,14 @@ try {
           return range.getBoundingClientRect();
         });
       const wrap = button.closest(".table-wrap");
+      const finding = wrap.querySelector("td.finding");
+      const cell = getComputedStyle(finding);
+      const title = getComputedStyle(finding.querySelector("a"));
+      const ctx = document.createElement("canvas").getContext("2d");
+      ctx.font = title.fontWeight + " " + title.fontSize + " " + title.fontFamily;
       return {
+        titleMinimum: 25 * ctx.measureText("0").width,
+        titleSpace: finding.getBoundingClientRect().width - parseFloat(cell.paddingLeft) - parseFloat(cell.paddingRight),
         twoLines: wordBounds.length === 2 && wordBounds[1].top >= wordBounds[0].bottom,
         gutter: wrap.getBoundingClientRect().left,
         tableWidth: wrap.scrollWidth,
@@ -343,11 +350,12 @@ try {
       };
     });
     assert(layout.twoLines, "Project priority should occupy two lines at " + width);
-    if (width >= 500) {
+    assert(layout.titleSpace + 0.5 >= layout.titleMinimum, "Title column narrower than 25 characters at " + width);
+    if (width >= 700) {
       assert(layout.overflow <= 1, "Issue columns overflow at " + width);
       assert.deepEqual(layout.clippedHeadings, [], "Clipped issue headings at " + width);
     }
-    if (width === 390) assert(layout.tableWidth <= 505, "Compact columns should fit within 505 px");
+    if (width === 390) assert(layout.tableWidth - layout.titleMinimum <= 410, "Other compact columns widened");
     gutters.set(width, layout.gutter);
   }
   assert(gutters.get(1440) > gutters.get(1140) && gutters.get(1140) > gutters.get(1000), "List gutters shrink before the table overflows");
@@ -757,10 +765,10 @@ try {
   assert.deepEqual(await columnBounds(), firstPageColumns);
   const versionCell = listTable.locator("tbody tr").first().locator("td").last();
   assert(await versionCell.evaluate(cell => cell.scrollWidth <= cell.clientWidth + 1));
-  for (const width of [899, 641, 500, 390]) {
+  for (const width of [899, 700, 641, 500, 390]) {
     await page.setViewportSize({ width, height: 800 });
     const overflow = await listTable.evaluate(table => table.parentElement.scrollWidth - table.parentElement.clientWidth);
-    if (width >= 500) assert(overflow <= 1, "Long version widened the issue table at " + width);
+    if (width >= 700) assert(overflow <= 1, "Long version widened the issue table at " + width);
     assert(await versionCell.evaluate(cell => cell.scrollWidth <= cell.clientWidth + 1));
   }
   await page.setViewportSize({ width: 1440, height: 800 });
