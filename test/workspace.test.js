@@ -806,3 +806,37 @@ test("pre-tracing summaries and retried flushes cannot duplicate or invent trace
   now += 30 * 86400000;
   await stats.close();
 });
+
+test("plain issue browsing does not opt into search transactions", async () => {
+  const stages = [];
+  const q = { async rows(sql, args, stage) {
+    stages.push(stage);
+    return stages.length % 2 ? [] : [{ total: 1 }];
+  } };
+  await listIssues(q, owner, new URLSearchParams("page=2"));
+  await listIssues(q, owner, new URLSearchParams("page=2&q=sample"));
+  assert.deepEqual(stages, [undefined, undefined, "issuePage", "recount"]);
+});
+
+test("PostgreSQL restores JIT on the same connection after search success and failure",
+  { skip: !process.env.FIXERBOARD_TEST_DATABASE_URL }, async () => {
+    const { statistics } = await import("../src/statistics.ts");
+    const database = await openDatabase();
+    try {
+      // Use a fresh pool with a single sequential client for reuse checks.
+      await database.rows("SET jit = on");
+      const probe = "SELECT pg_backend_pid() AS pid, current_setting('jit') AS jit, current_setting('transaction_read_only') AS ro";
+      const [initial] = await database.rows(probe);
+      assert.equal(initial.jit, "on");
+      const stats = statistics(database);
+      for (const stage of ["rankedPage", "issuePage", "recount", "nearest", "lexical"]) {
+        const [inside] = await stats.search("semantic", q => q.rows(probe, [], stage));
+        assert.deepEqual(inside, { ...initial, jit: "off", ro: "on" });
+        assert.deepEqual((await database.rows(probe))[0], initial);
+      }
+      await assert.rejects(stats.search("semantic", q =>
+        q.rows("SELECT 1 / (current_setting('jit') = 'on')::int", [], "rankedPage")), { code: "22012" });
+      assert.deepEqual((await database.rows(probe, [], "vectorSupport"))[0], initial);
+      assert.deepEqual((await database.transaction(q => q.rows(probe)))[0], initial);
+    } finally { await database.close(); }
+  });

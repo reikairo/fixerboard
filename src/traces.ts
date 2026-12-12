@@ -38,7 +38,7 @@ export function recording(db: Query) {
     async rows(sql, args, statement = "statement") {
       const begin = performance.now();
       until("application", begin);
-      try { return await db.rows(sql, args); }
+      try { return await db.rows(sql, args, statement); }
       finally {
         const end = performance.now();
         t.sqlMs += end - begin;

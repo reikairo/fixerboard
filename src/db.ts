@@ -20,8 +20,25 @@ export async function openDatabase(): Promise<Database> {
       rows: async (sql, params = []) =>
         Array.from(await conn.unsafe(sql, params)),
     });
+    const direct = adapter(pg);
     return {
-      ...adapter(pg),
+      async rows(sql, params, statement) {
+        switch (statement) {
+          case "issuePage":
+          case "rankedPage":
+          case "recount":
+          case "lexical":
+          case "nearest":
+            // Compilation can dominate ranking. Keep the setting on the same
+            // connection as this statement and release it on commit or rollback.
+            return pg.begin("read only", async tx => {
+              await tx.unsafe("SET LOCAL jit = off");
+              return adapter(tx).rows(sql, params);
+            });
+          default:
+            return direct.rows(sql, params);
+        }
+      },
       transaction: async (work) =>
         (await pg.begin((tx) => work(adapter(tx)))) as any,
       close: () => pg.end(),
