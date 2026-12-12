@@ -63,14 +63,109 @@ async function checkIssueEdits(owner, origin) {
   await expect(priority.getByRole("alert")).toHaveText("Enter a decimal priority");
   await expect(priority.locator("input")).toHaveValue("invalid");
   await expect(priority.locator("input")).toBeFocused();
+  await page.getByRole("link", { name: "My issues", exact: true }).click();
+  await expect(priority.locator("input")).toBeFocused();
+  await expect(priority.locator("input")).toHaveValue("invalid");
+  assert.equal(new URL(page.url()).searchParams.has("view"), false);
   await priority.locator("input").press("Escape");
   assert.equal(new URL(page.url()).searchParams.has("sort"), false);
+  await description.getByRole("button").click();
+  await description.locator("textarea").fill("");
+  await page.locator(".issue-preview .close-description").click();
+  await expect(description.getByRole("alert")).toBeVisible();
+  await expect(description.locator("textarea")).toBeFocused();
+  await description.locator("textarea").press("Escape");
+  await page.locator(".issue-preview .close-description").click();
+  await expect(description).toHaveCount(0);
   const severity = row.locator(".severity-cell");
   await severity.getByRole("button").click();
   await severity.locator("select").selectOption("3");
   await severity.locator("select").press("Tab");
   await expect(titles).toHaveText(["Combat", "Index"]);
   await page.close();
+}
+
+async function checkDraftAndImport(owner, origin, db) {
+  const page = await owner.newPage();
+  const project = "Workbench";
+  const raw = "    first = 10\r\n    second = 20  ";
+  const entries = parseReport(JSON.stringify([
+    { source_id: "WORK2-47", title: "Code formatting", description: raw },
+  ]), () => project, "json");
+  await db.rows(await readFile(new URL("../src/import-findings.sql", import.meta.url), "utf8"), [JSON.stringify(entries)]);
+  const [original] = await db.rows("SELECT id,revision FROM tracker_issues WHERE source_id='WORK2-47'");
+  const endpoint = origin + "/api/issues/" + original.id;
+  const detail = async () => (await owner.request.get(endpoint)).json();
+  await page.goto(origin + "/issues/" + original.id);
+  const cell = page.locator('[data-inline="description"]');
+  const input = cell.locator("textarea");
+  for (const key of ["Escape", "Tab"]) {
+    await cell.getByRole("button").click();
+    if (key === "Escape") await input.fill("Discard this");
+    await input.press(key);
+    await expect(cell.getByRole("button")).toBeVisible();
+    const { issue } = await detail();
+    assert.equal(issue.revision, original.revision);
+    assert.equal(issue.description, raw);
+  }
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Title", { exact: true }).fill("Renamed report");
+  await dialog.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(page.locator(".history summary")).toHaveText(["Title edited · previous version"]);
+  assert.equal((await detail()).issue.description, raw);
+
+  const release = Promise.withResolvers();
+  const refresh = page.waitForResponse(response => response.url() === endpoint && response.request().method() === "GET");
+  const waiting = page.waitForRequest(request => request.url() === endpoint && request.method() === "GET");
+  await page.route(endpoint, async route => {
+    if (route.request().method() !== "GET") return route.continue();
+    const response = await route.fetch();
+    await release.promise;
+    await route.fulfill({ response });
+  });
+  try {
+    await page.getByRole("button", { name: "Claim issue" }).click();
+    await waiting;
+    await cell.getByRole("button").click();
+    await input.fill("Still typing");
+  } finally {
+    release.resolve();
+  }
+  await (await refresh).finished();
+  await page.waitForLoadState("networkidle");
+  await expect(input).toHaveValue("Still typing");
+  await expect(input).toBeFocused();
+  await input.press("Tab");
+  await expect(page.getByRole("button", { name: "Defer" })).toBeVisible();
+  assert.equal((await detail()).issue.description, "Still typing");
+  await page.close();
+
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async url => {
+    assert.match(String(url), /^https:\/\/api\.github\.com\//);
+    calls++;
+    return Response.json(String(url).includes("/comments")
+      ? [{ id: 100, body: "Discussion body" }]
+      : { title: "Snapshot test", body: "Copied text", state: "open", labels: [] });
+  };
+  try {
+    for (const mode of ["link", "copy", "copy", "link"]) {
+      const response = await owner.request.post(origin + "/api/github", {
+        headers: { Origin: origin },
+        data: { project, issue: original.id, mode, url: "https://github.com/example/repo/issues/16" },
+      });
+      assert.equal(response.status(), 200);
+    }
+    assert.equal(calls, 2);
+    const { snapshots } = await detail();
+    assert.equal(snapshots.length, 1);
+    assert.equal(snapshots[0].payload.body, "Copied text");
+    assert.equal(snapshots[0].payload.comments[0].body, "Discussion body");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 }
 
 // Measure the visible interval in the page, independently of Playwright polling.
@@ -1382,6 +1477,7 @@ try {
     .toBe(401);
   await external.close();
   await manager.close();
+  await checkDraftAndImport(owner, origin, db);
   await page.getByRole("link", { name: "My issues" }).click();
   await expect(
     page.getByRole("link", { name: "Search skips the last result" }),

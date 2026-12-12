@@ -280,16 +280,15 @@ export function server(db: Database, config: Config) {
       if (path === "/api/github") {
         const { url: canonical } = issueURL(d.url);
         const project = str(d.project);
-        const [existing] = await db.rows(
-          "SELECT s.issue_id AS id FROM tracker_snapshots s JOIN tracker_issues i ON i.id=s.issue_id WHERE i.project=$1 AND s.url=$2 ORDER BY i.id LIMIT 1",
-          [project, canonical],
-        );
-        if (
-          existing &&
-          !d.refresh &&
-          (!d.issue || Number(existing.id) === integer(d.issue))
-        )
-          return send(existing);
+        const requested = d.issue ? integer(d.issue) : null;
+        const lookup = `SELECT s.issue_id AS id, s.payload->>'state' AS state
+          FROM tracker_snapshots s JOIN tracker_issues i ON i.id=s.issue_id
+          WHERE i.project=$1 AND s.url=$2 AND ($3::bigint IS NULL OR i.id=$3)
+          ORDER BY i.id LIMIT 1`;
+        const args = [project, canonical, requested];
+        const reusable = (state: string) => !d.refresh && (d.mode === "link" || state !== "link");
+        const [existing] = await db.rows(lookup, args);
+        if (existing && reusable(existing.state)) return send({ id: existing.id });
         // Credentials for private repositories are available only to the owner.
 
         const snap =
@@ -324,20 +323,13 @@ export function server(db: Database, config: Config) {
               [project],
             );
             check(locked, "Project not found", 404);
-            const [cached] = await q.rows(
-              "SELECT s.issue_id AS id FROM tracker_snapshots s JOIN tracker_issues i ON i.id=s.issue_id WHERE i.project=$1 AND s.url=$2 ORDER BY i.id LIMIT 1",
-              [project, canonical],
-            );
-            const id = d.issue
-              ? integer(d.issue)
-              : (cached?.id ??
-                (
-                  await createIssue(q, member, {
-                    project,
-                    title: snap.payload.title,
-                    description: canonical,
-                  })
-                ).id);
+            const [cached] = await q.rows(lookup, args);
+            if (cached && reusable(cached.state)) return { id: cached.id };
+            const id = requested ?? cached?.id ?? (await createIssue(q, member, {
+              project,
+              title: snap.payload.title,
+              description: canonical,
+            })).id;
             check(
               (
                 await q.rows(
@@ -348,8 +340,7 @@ export function server(db: Database, config: Config) {
               "Issue not found",
               404,
             );
-            if (!cached || d.refresh || Number(cached.id) !== Number(id))
-              await attachSnapshot(q, id, member, snap);
+            await attachSnapshot(q, id, member, snap);
             return { id };
           }),
         );

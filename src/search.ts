@@ -110,13 +110,19 @@ export async function similar(
   const lexical = await q.rows(
     documents +
       `, best AS (
-    SELECT DISTINCT ON (i.id) i.id,i.source_id,i.title,d.body AS fragment,d.key,
+    SELECT DISTINCT ON (i.id) i.id,i.source_id,i.title,d.body,d.key,
     ts_rank_cd(to_tsvector('simple',d.body),plainto_tsquery('simple',$2)) +
     CASE WHEN strpos(lower(d.body),lower($2))>0 OR lower(i.source_id)=lower($2) THEN 1 ELSE 0 END AS score
-    FROM docs d JOIN tracker_issues i ON i.id=d.issue_id WHERE i.project=$1 AND
+    FROM source_docs d JOIN tracker_issues i ON i.id=d.issue_id WHERE i.project=$1 AND
     (to_tsvector('simple',d.body) @@ plainto_tsquery('simple',$2) OR strpos(lower(d.body),lower($2))>0 OR lower(i.source_id)=lower($2))
     ORDER BY i.id,score DESC,d.key
-    ) SELECT * FROM best ORDER BY score DESC,id LIMIT 100`,
+    ) SELECT id,source_id,title,
+      CASE WHEN length(body)<=1000 THEN body
+        WHEN strpos(lower(body),lower($2))>0 THEN substr(body,greatest(1,strpos(lower(body),lower($2))-200),1000)
+        ELSE left(ts_headline('simple',body,plainto_tsquery('simple',$2),
+          'StartSel="", StopSel="", MaxFragments=2, MaxWords=45, MinWords=10'),1000)
+      END AS fragment
+    FROM best ORDER BY score DESC,id LIMIT 100`,
     [project, query],
   );
   let semantic: typeof lexical = [];

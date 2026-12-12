@@ -135,7 +135,7 @@ function area(name, label, value = "") {
     esc(label) +
     '<textarea aria-label="' + esc(label) + '" name="' +
     name +
-    '">' +
+    '">\n' +
     esc(value) +
     "</textarea></label>"
   );
@@ -1028,7 +1028,7 @@ function saveListSelection() {
   activeList?.selectionChanged();
 }
 const fieldLabels = {
-  description: "Description", component: "Component", severity: "Severity",
+  title: "Title", description: "Description", component: "Component", severity: "Severity",
   bug_type: "Bug type", version: "Version", project_priority: "Project priority",
   iteration_id: "Iteration", assignee: "Assignee", verifier: "Reviewer", guest_visible: "Guest visibility",
 };
@@ -1083,13 +1083,13 @@ function bindFields(root, rows) {
   }
   return issues;
 }
-function saveInline(r, data) {
+function saveIssueChange(r, data) {
   if (r.revision == null) return api("issues/" + r.id, data);
   // Preserve optimistic locking when the next field blurs before the previous write returns.
   const prior = issueWrites.get(r) || Promise.resolve();
   const request = prior.catch(() => {}).then(async () => {
     const saved = await api("issues/" + r.id, { ...data, revision: r.revision, returnRevision: true });
-    r.revision = saved.revision;
+    if (saved.revision != null) r.revision = saved.revision;
     return saved;
   });
   issueWrites.set(r, request);
@@ -1105,6 +1105,7 @@ function editField(cell, button, r, key) {
   if (choices) for (const [value, label] of choices) input.add(new Option(label, value));
   input.className = "inline-control";
   input.value = previous;
+  const initialValue = input.value;
   if (key === "project_priority") input.inputMode = "decimal";
   input.setAttribute("aria-label", fieldLabels[key] + " for " + r.source_id);
   const editor = document.createElement("span");
@@ -1136,15 +1137,16 @@ function editField(cell, button, r, key) {
       input.blur();
     } else if (event.key === "Escape") {
       event.preventDefault();
-      input.value = previous;
-      input.blur();
+      input.onblur = null;
+      finish();
+      fieldEditFinished(cell, false);
       button.focus();
     }
   };
   input.onblur = async () => {
     if (saving) return;
-    const value = input.value.trim();
-    if (value === previous) {
+    const value = key === "description" ? input.value : input.value.trim();
+    if (input.value === initialValue || value === previous) {
       finish();
       fieldEditFinished(cell, false);
       return;
@@ -1162,7 +1164,7 @@ function editField(cell, button, r, key) {
     indicator.setAttribute("aria-label", "Saving " + fieldLabels[key].toLowerCase());
     editor.append(indicator);
     const minimum = minimumLoadingTime();
-    const request = saveInline(r, fieldRequest(key, value)).finally(() => minimum);
+    const request = saveIssueChange(r, fieldRequest(key, value)).finally(() => minimum);
     inlineWrites.add(request);
     try {
       const saved = await request;
@@ -1207,13 +1209,7 @@ function fieldEditFinished(cell, changed) {
   const page = current;
   if (changed) page.inlineDirty = true;
   if (!page.inlineDirty || app.querySelector(".inline-control")) return;
-  const version = inlineVersion;
-  api("issues/" + page.issue.id).then(data => {
-    if (current !== page || inlineVersion !== version || app.querySelector(".inline-control") || viewRequest) return;
-    const restoreFocus = inlineFocus();
-    renderIssue(data);
-    restoreFocus?.();
-  }).catch(notice);
+  refreshIssue(page.issue.id).catch(notice);
 }
 function bindIssueRows(rows, signal) {
   const issues = bindFields(app, rows);
@@ -1260,7 +1256,16 @@ function bindIssueRows(rows, signal) {
       el.open = false;
       placeDescription();
     }
-    function closeDescription(event) {
+    async function closeDescription(event) {
+      if (description.querySelector(".inline-control")) {
+        try {
+          await finishInlineWrites();
+        } catch (error) {
+          notice(error);
+          return;
+        }
+        if (signal.aborted || !el.open || description.querySelector(".inline-control")) return;
+      }
       const start = issueRow.getBoundingClientRect().top;
       const headerHeight = issueRow.closest("table").tHead.offsetHeight;
       const issueBottom = issueRow.getBoundingClientRect().bottom;
@@ -1495,7 +1500,16 @@ document.addEventListener("click", event => {
   if (!link || link.target || link.hasAttribute("download")) return;
   const target = new URL(link.href);
   const openIssue = activeList && link.matches(".finding > a") && /^\/issues\/\d+$/.test(target.pathname);
-  if (target.origin !== location.origin || !(openIssue || (current && isListUrl(target)))) return;
+  if (target.origin !== location.origin || !(current || activeList)) return;
+  if (!openIssue && !isListUrl(target)) {
+    if (inlineWrites.size || app.querySelector(".inline-control")) {
+      event.preventDefault();
+      finishInlineWrites().then(() => {
+        if (!app.querySelector(".inline-control")) location.assign(target.href);
+      }).catch(notice);
+    }
+    return;
+  }
   event.preventDefault();
   visit(target).catch(notice);
 });
@@ -1506,16 +1520,27 @@ function backList() {
   return '<div class="subnav"><a href="' + esc(href) + '">← Back to issues</a></div>';
 }
 async function refreshIssue(id) {
+  const page = current;
+  if (page?.issue.id !== id) return;
+  page.inlineDirty = true;
+  const request = page.refresh = Symbol();
   const data = await api("issues/" + id);
-  if (current?.issue.id === id) renderIssue(data);
+  if (current !== page || page.refresh !== request || viewRequest || app.querySelector(".inline-control")) return;
+  const restoreFocus = inlineFocus();
+  renderIssue(data);
+  restoreFocus?.();
 }
 function editHistory(body) {
-  const { previous } = JSON.parse(body);
-  if ("description" in previous)
-    return '<details><summary>Description edited · previous version</summary><div class="prose">' +
-      renderMarkdown(previous.description) + "</div></details>";
-  const [key] = Object.keys(previous);
-  return '<p>' + esc((fieldLabels[key] || "Issue") + " edited") + '</p>';
+  const { previous, changedOnly } = JSON.parse(body);
+  const keys = Object.keys(previous);
+  // Older full-form edits stored all fields, including unchanged ones.
+  const legacy = !changedOnly && keys.length > 1;
+  return keys.map(key => {
+    const label = fieldLabels[key] || "Issue";
+    const summary = legacy ? "Previous " + label.toLowerCase() : label + " edited · previous version";
+    const value = key === "description" ? renderMarkdown(previous[key]) : esc(fieldDisplay(previous, key));
+    return '<details><summary>' + esc(summary) + '</summary><div class="prose">' + value + '</div></details>';
+  }).join("");
 }
 function renderIssue(data) {
   current = data;
@@ -1780,11 +1805,7 @@ function projectList() {
 async function mutateIssue(issue, action, params = {}) {
   const id = issue.id;
   if (current?.issue.id !== id) throw new Error("The issue is no longer open.");
-  await api("issues/" + id, {
-    action,
-    ...params,
-    revision: issue.revision,
-  });
+  await saveIssueChange(issue, { action, ...params });
   await refreshIssue(id);
 }
 function bulkFieldDialog() {

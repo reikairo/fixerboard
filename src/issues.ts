@@ -94,8 +94,12 @@ export async function listIssues(q: Query, v: Viewer, input: URLSearchParams, id
     bug_type: "bug_type",
     version: "version",
   };
-  if (!projectScoped(v))
-    Object.assign(fields, { assignee: "assignee", iteration: "iteration_id" });
+  const mine = input.get("view") === "mine" && !projectScoped(v);
+  if (!projectScoped(v)) {
+    fields.iteration = "iteration_id";
+    if (mine) where.push("assignee=" + bind(v.name));
+    else fields.assignee = "assignee";
+  }
   for (const [key, col] of Object.entries(fields)) {
     const term = input.get(key);
     if (term)
@@ -107,8 +111,7 @@ export async function listIssues(q: Query, v: Viewer, input: URLSearchParams, id
   const state = input.get("status");
   if (state === "withdrawn") where.push("withdrawn");
   else if (state) where.push("NOT withdrawn", "status=" + bind(str(state)));
-  else if (input.get("view") === "mine" && !projectScoped(v))
-    where.push("status IN ('active','deferred')");
+  else if (mine) where.push("NOT withdrawn", "status IN ('active','deferred')");
   if (input.get("free") === "1" && !projectScoped(v))
     where.push("assignee IS NULL", "status='open'", "NOT withdrawn");
   if (input.has("severity") && input.get("severity") !== "")
@@ -224,10 +227,17 @@ export async function detail(q: Query, v: Viewer, id: number) {
   const links = v.role === "guest" ? [] : await q.rows("SELECT url,note FROM tracker_issue_links WHERE issue_id=$1 ORDER BY url", [id]);
   return { issue, history, snapshots, links };
 }
+function descriptionText(value: unknown, previous?: string): string {
+  // Browsers normalize textarea line endings. Keep an untouched import byte-for-byte.
+  if (previous !== undefined && typeof value === "string" &&
+      value.replace(/\r\n?/g, "\n") === previous.replace(/\r\n?/g, "\n")) return previous;
+  str(value, 200000);
+  return value as string; // Indentation and trailing spaces are meaningful in Markdown.
+}
 export async function createIssue(q: Query, m: Member, data: Row) {
   const project = str(data.project),
     title = str(data.title, 500),
-    body = str(data.description, 200000);
+    body = descriptionText(data.description);
   check(
     (await q.rows("SELECT name FROM tracker_projects WHERE name=$1", [project]))
       .length,
@@ -250,6 +260,16 @@ export async function createIssue(q: Query, m: Member, data: Row) {
   return issue;
 }
 export async function change(q: Query, m: Member | Maintainer, id: number, d: Row) {
+  if (d.action === "duplicate" && m.role !== "maintainer") {
+    // Lock both rows in a stable order, then recheck the target in projectAction
+    // using a fresh snapshot after any concurrent closure has committed.
+    await q.rows(
+      `SELECT id FROM tracker_issues WHERE id=$1 OR
+       (project=(SELECT project FROM tracker_issues WHERE id=$1) AND (source_id=$2 OR id::text=$2))
+       ORDER BY id FOR UPDATE`,
+      [id, str(String(d.target ?? ""), 120).toUpperCase()],
+    );
+  }
   const [old] = await q.rows(
     "SELECT *, project_priority::text AS priority_before FROM tracker_issues WHERE id=$1" + (m.role === "maintainer" ? " AND guest_visible AND project=$2" : "") + " FOR UPDATE",
     m.role === "maintainer" ? [id,m.project] : [id],
@@ -301,40 +321,30 @@ export async function change(q: Query, m: Member | Maintainer, id: number, d: Ro
     const field = d.field;
     check(["title", "description", "component", "severity", "version"].includes(field), "Unsupported issue field");
     const value = field === "severity" ? integer(d.value, 3, 0)
-      : str(d.value, field === "description" ? 200000 : field === "title" ? 500 : 120,
-          field === "description" || field === "title");
+      : field === "description" ? descriptionText(d.value, old.description)
+      : str(d.value, field === "title" ? 500 : 120, field === "title");
     if (old[field] === value) return { ok: true };
     await q.rows("UPDATE tracker_issues SET " + field + "=$2 WHERE id=$1", [id, value]);
     return { event: await event(q, id, by, "edited", JSON.stringify({previous: {[field]: old[field]}})) };
   }
   if (d.action === "edit") {
-    const title = str(d.title, 500),
-      description = str(d.description, 200000),
-      component = str(d.component ?? "", 120, false),
-      version = str(d.version ?? "", 120, false),
-      severity = integer(d.severity ?? 0, 3, 0);
+    const next = {
+      title: str(d.title, 500),
+      description: descriptionText(d.description, old.description),
+      component: str(d.component ?? "", 120, false),
+      version: str(d.version ?? "", 120, false),
+      severity: integer(d.severity ?? 0, 3, 0),
+      bug_type: str(d.bug_type ?? old.bug_type, 120, false),
+    };
+    const previous: Row = {};
+    for (const [key, value] of Object.entries(next))
+      if (value !== old[key]) previous[key] = old[key];
+    if (!Object.keys(previous).length) return { ok: true };
     await q.rows(
       "UPDATE tracker_issues SET title=$2,description=$3,component=$4,severity=$5,version=$6,bug_type=$7 WHERE id=$1",
-      [id, title, description, component, severity, version, str(d.bug_type ?? old.bug_type, 120, false)],
+      [id, next.title, next.description, next.component, next.severity, next.version, next.bug_type],
     );
-    return {
-      event: await event(
-        q,
-        id,
-        m.name,
-        "edited",
-        JSON.stringify({
-          previous: {
-            title: old.title,
-            description: old.description,
-            component: old.component,
-            bug_type: old.bug_type,
-            severity: old.severity,
-            version: old.version,
-          },
-        }),
-      ),
-    };
+    return { event: await event(q, id, m.name, "edited", JSON.stringify({ previous, changedOnly: true })) };
   }
   if (d.action === "visibility") {
     check(m.role === "owner", "Owner access required", 403);

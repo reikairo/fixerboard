@@ -518,3 +518,53 @@ test("similar issues rank once per issue before limiting text and vector matches
   const semantic = await similar(db, project, "unmatched keyword", embedding);
   assert.deepEqual(semantic.map(hit => hit.id), expected);
 });
+
+test("reciprocal duplicate closures leave one original", async () => {
+  const a = await create("Duplicate A"), b = await create("Duplicate B");
+  const [target] = await db.rows("SELECT source_id FROM tracker_issues WHERE id=$1", [b.id]);
+  await db.transaction(async q => {
+    await change(q, owner, a.id, { action: "duplicate", target: target.source_id, note: "Same issue" });
+    if (process.env.FIXERBOARD_TEST_DATABASE_URL) {
+      // With independent connections, the original must stay locked until commit.
+      await assert.rejects(db.transaction(async other => {
+        await other.rows("SET LOCAL lock_timeout='250ms'");
+        await change(other, owner, b.id, { action: "duplicate", target: a.id, note: "Reversed" });
+      }), { code: "55P03" });
+    }
+  });
+  await assert.rejects(act(owner, b.id, "duplicate", { target: a.id, note: "Reversed" }), { status: 404 });
+  assert.equal((await detail(db, owner, b.id)).issue.status, "open");
+  assert.equal((await detail(db, owner, a.id)).issue.resolution, "duplicate");
+});
+
+test("mine always filters by the caller, including explicit status and assignee filters", async () => {
+  const a = await create("Mine fixture A"), b = await create("Mine fixture B");
+  await act(one, a.id, "claim");
+  await act(two, b.id, "claim");
+  for (const extra of ["", "&status=active&assignee=Beta"]) {
+    const result = await listIssues(db, one, new URLSearchParams("view=mine&q=Mine+fixture" + extra));
+    assert.deepEqual(result.rows.map(r => r.id), [a.id]);
+  }
+});
+
+test("full edits record only changed fields and preserve Markdown and unchanged revisions", async () => {
+  const description = "    first line\r\n    second line  ";
+  const { id } = await createIssue(db, owner, { project, title: "Before", description });
+  const fields = { title: "After", description: description.replace("\r\n", "\n"), severity: 2 };
+  await act(owner, id, "edit", fields);
+  const edited = await detail(db, owner, id);
+  assert.equal(edited.issue.description, description);
+  assert.deepEqual(JSON.parse(edited.history.at(-1).body).previous, { title: "Before", severity: 0 });
+  await act(owner, id, "edit", fields);
+  assert.equal((await detail(db, owner, id)).issue.revision, edited.issue.revision);
+  await assert.rejects(act(owner, id, "setField", { field: "description", value: "   " }), { status: 400 });
+});
+
+test("lexical similarity finds words in different fragments of the same report", async () => {
+  const description = "starlight " + "echo ".repeat(260) + "telescope";
+  const { id } = await createIssue(db, owner, { project, title: "Long report", description });
+  const hits = await similar(db, project, "starlight telescope");
+  assert.deepEqual(hits.map(hit => hit.id), [String(id)]);
+  assert.ok(hits[0].fragment.length <= 1000);
+  assert.match(hits[0].fragment, /starlight.*telescope/s);
+});
