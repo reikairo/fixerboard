@@ -14,7 +14,7 @@ const documents = `WITH source_docs AS (
 )`;
 async function cosineDistance(q: Query, ref: string) {
   const [extension] = await q.rows(
-    "SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname='vector') AS available",
+    "SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname='vector') AS available", [], "vectorSupport",
   );
   return extension.available
     ? `(v.embedding::vector <=> (${ref}::text::real[])::vector)`
@@ -123,7 +123,7 @@ export async function similar(
           'StartSel="", StopSel="", MaxFragments=2, MaxWords=45, MinWords=10'),1000)
       END AS fragment
     FROM best ORDER BY score DESC,id LIMIT 100`,
-    [project, query],
+    [project, query], "lexical",
   );
   let semantic: typeof lexical = [];
   if (embedding !== undefined) {
@@ -138,7 +138,7 @@ export async function similar(
       JOIN tracker_issues i ON i.id=d.issue_id WHERE i.project=$1
       ORDER BY i.id,distance,d.key
       ) SELECT * FROM best ORDER BY distance,id LIMIT 100`,
-      [project, model, arr],
+      [project, model, arr], "nearest",
     );
   }
   const merged = new Map<

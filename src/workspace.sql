@@ -113,3 +113,14 @@ CREATE TABLE IF NOT EXISTS tracker_statistics (
   model_read_bytes bigint,
   PRIMARY KEY(minute, sample_id)
 );
+
+CREATE TABLE IF NOT EXISTS tracker_search_traces (
+  minute integer NOT NULL,
+  sample_id uuid NOT NULL,
+  id uuid NOT NULL,
+  duration_us bigint NOT NULL,
+  detail jsonb NOT NULL,
+  PRIMARY KEY(minute, sample_id, id),
+  FOREIGN KEY(minute, sample_id) REFERENCES tracker_statistics ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS tracker_traces_longest ON tracker_search_traces(duration_us DESC, id);

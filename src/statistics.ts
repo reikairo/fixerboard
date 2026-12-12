@@ -4,13 +4,15 @@ import { cpus, freemem, totalmem } from "node:os";
 import type { Query } from "./db.ts";
 import { check } from "./input.ts";
 import { indexCoverage, model } from "./search.ts";
-import { timing, type Timing } from "./query-cache.ts";
+import type { Timing } from "./query-cache.ts";
+import { recording, mergeProfile, tracePage, type Profile, type Source, type Trace } from "./traces.ts";
 
 const ranges = { "1h": [60, 1], "24h": [1440, 30], "7d": [10080, 180], "30d": [43200, 720] };
 const modes = ["text", "semantic", "combined"] as const;
 type Mode = typeof modes[number];
 function counters() {
   return {
+    profile: { count: 0, stages: {} } as Profile,
     count: 0, errors: 0, maxMs: 0, totalMs: 0, sqlMs: 0, queueMs: 0, modelMs: 0, sharedMs: 0,
     hit: 0, miss: 0, shared: 0, histogram: {} as Record<number, number>,
   };
@@ -22,11 +24,12 @@ type Activity = {
   indexErrors: number;
 };
 type Host = { cpu: number | null; memory: number; reads: number | null };
-type Sample = { minute: number; id: string; activity?: Activity; host?: Host };
+type Sample = { minute: number; id: string; activity?: Activity; traces?: Trace[]; host?: Host };
 
 function merge(to: Counts, from: Counts) {
   for (const key of ["count","errors","totalMs","sqlMs","modelMs","queueMs","sharedMs","hit","miss","shared"] as const)
     to[key] += from[key];
+  if (from.profile) mergeProfile(to.profile, from.profile); // Older minutes have no traces.
   to.maxMs = Math.max(to.maxMs, from.maxMs);
   for (const [ms, n] of Object.entries(from.histogram))
     to.histogram[+ms] = (to.histogram[+ms] || 0) + n;
@@ -100,22 +103,20 @@ export function statistics(db: Query, now = Date.now) {
   function activity(): Activity {
     return sample().activity ??= { searches: {}, indexed: 0, indexErrors: 0 };
   }
-  async function search<T>(mode: string, run: (q: Query, t: Timing) => Promise<T>) {
-    const t = timing(), start = performance.now();
-    const q: Query = {
-      async rows(sql, args) {
-        const begin = performance.now();
-        try { return await db.rows(sql, args); }
-        finally { t.sqlMs += performance.now() - begin; }
-      },
-    };
+  async function search<T>(mode: string, run: (q: Query, t: Timing) => Promise<T>, source: Source = "issues") {
+    const { q, t, finish } = recording(db);
     let failed = false;
     try { return await run(q, t); }
     catch (error) { failed = true; throw error; }
     finally {
-      const ms = Math.round(performance.now() - start);
+      const at = now();
       const key = modes.includes(mode as Mode) ? mode as Mode : "text";
-      const c = activity().searches[key] ??= counters();
+      const row = sample(Math.floor(at / 60000));
+      const data: Activity = row.activity ??= { searches: {}, indexed: 0, indexErrors: 0 };
+      const c = data.searches[key] ??= counters();
+      const trace = finish(key, source, failed, at, c.profile);
+      (row.traces ??= []).push(trace);
+      const ms = Math.round(trace.us / 1000);
       c.count++;
       if (failed) c.errors++;
       if (t.cache) c[t.cache]++;
@@ -132,10 +133,17 @@ export function statistics(db: Query, now = Date.now) {
     const batch = [...pending.values()].filter(s => final || s.minute < cutoff);
     if (batch.length) {
       // Use a stable ID on retries, and a new ID if the service restarts mid-minute.
-      await db.rows(`INSERT INTO tracker_statistics
+      await db.rows(`WITH batch AS (
+        SELECT * FROM jsonb_to_recordset($1::text::jsonb)
+          AS s(minute int,id uuid,activity jsonb,host jsonb,traces jsonb)
+      ), saved AS (
+        INSERT INTO tracker_statistics
         SELECT minute,id,activity,(host->>'cpu')::real,(host->>'memory')::bigint,(host->>'reads')::bigint
-        FROM jsonb_to_recordset($1::text::jsonb) AS s(minute int,id uuid,activity jsonb,host jsonb)
-        ON CONFLICT DO NOTHING`, [JSON.stringify(batch)]);
+        FROM batch ON CONFLICT DO NOTHING RETURNING minute, sample_id
+      ) INSERT INTO tracker_search_traces
+        SELECT b.minute,b.id,(t->>'id')::uuid,(t->>'us')::bigint,t
+        FROM batch b JOIN saved s ON s.minute=b.minute AND s.sample_id=b.id
+        CROSS JOIN LATERAL jsonb_array_elements(b.traces) t`, [JSON.stringify(batch)]);
       for (const s of batch) pending.delete(s.minute);
     }
     await db.rows("DELETE FROM tracker_statistics WHERE minute <= $1", [cutoff - 43200]);
@@ -162,7 +170,7 @@ export function statistics(db: Query, now = Date.now) {
     for (const at of pending.keys()) if (at < minute() - 1440) pending.delete(at);
     await flush();
   }
-  async function report(range: string) {
+  async function report(range: string, offset = 0) {
     check(Object.hasOwn(ranges, range), "Choose 1h, 24h, 7d or 30d");
     const [span, step] = ranges[range as keyof typeof ranges];
     const end = minute(), start = end - span + 1;
@@ -189,7 +197,8 @@ export function statistics(db: Query, now = Date.now) {
       }
     }
     // Exclude this process's unflushed samples even if a flush commits during the read.
-    const local = [...pending.values()].filter(s => s.minute >= start && s.minute <= end);
+    const local = [...pending.values()].filter(s => s.minute >= start && s.minute <= end)
+      .map(s => ({ ...s, traces: s.traces?.slice() }));
     for (const s of local) if (s.activity) add(s.minute, s.activity);
     const rows = await db.rows(`SELECT (minute-$1::int)/$2::int AS bucket,
       round(avg(cpu_percent))::int AS cpu, avg(memory_bytes)::float8 AS memory,
@@ -213,6 +222,8 @@ export function statistics(db: Query, now = Date.now) {
     return {
       range, bucketMinutes: step, generatedAt: now(),
       searches: summary(totals),
+      traces: { ...await tracePage(db, start, end, offset, local), count: totals.profile.count,
+        profiles: Object.fromEntries(modes.map(mode => [mode, byMode[mode].profile])) },
       modes: Object.fromEntries(modes.map(mode => [mode, summary(byMode[mode])])),
       index: { model, ready: coverage.indexed, total: coverage.total, waiting, indexed, errors: indexErrors,
         perMinute: rate, etaMinutes: !waiting ? 0 : rate ? Math.ceil(waiting / rate) : null },

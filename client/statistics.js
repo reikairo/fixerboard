@@ -50,6 +50,7 @@ function statisticsPage() {
         : '<div class="stats-empty">No searches in this period</div>'}
       <div class="stats-axis"><span>${esc(date(series[0].at))}</span><span>${esc(date(data.generatedAt))}</span></div></section>`;
   }
+  let offset = 0, traceState = { all: false };
   function render(data) {
     const { searches: all, index, server, cache } = data;
     const reused = all.hit + all.shared, requests = reused + all.miss;
@@ -66,7 +67,8 @@ function statisticsPage() {
       ${metric("Median latency", time(all.p50Ms), "p95 " + time(all.p95Ms))}
       ${metric("Embeddings reused", percent(reused, requests), number(all.hit) + " cached · " + number(all.shared) + " shared")}
       ${metric("Index ready", percent(index.ready, index.total), number(index.ready) + " of " + number(index.total) + " fragments")}
-      </div><div class="stats-pair">
+      </div><section class="card trace-panel"></section>
+      <div class="stats-pair">
       ${chart(data, "Server latency", [["p95Ms","p95"],["p50Ms","p50"]], time)}
       ${chart(data, "Search volume", [["count","Requests"]], number)}</div>
       <section class="card stats-modes"><h3>Search by mode</h3><div class="stats-scroll" tabindex="0">
@@ -84,6 +86,10 @@ function statisticsPage() {
         ["Query cache",cache ? cache.entries + " / " + cache.capacity + " vectors" : "Disabled"],
         ["Embedding requests pending",cache ? cache.pending : "—"]])}</section></div>
       <p class="meta">Server resources and index coverage show current values. A dash means no measurement is available. Statistics contain no search text.</p>`;
+    traceGraph(content.querySelector(".trace-panel"), data, traceState, page => {
+      offset = page;
+      void update();
+    });
   }
   let controller;
   async function update() {
@@ -92,7 +98,7 @@ function statisticsPage() {
     for (const button of controls) button.setAttribute("aria-pressed", String(button.dataset.range === period));
     refresh.disabled = true;
     try {
-      const data = await api("statistics?range=" + period, undefined, request.signal);
+      const data = await api("statistics?range=" + period + "&offset=" + offset, undefined, request.signal);
       if (request.signal.aborted) return;
       render(data);
       status.textContent = "Updated " + new Date(data.generatedAt).toLocaleTimeString() + " · Refreshes every minute";
@@ -105,6 +111,8 @@ function statisticsPage() {
     }
   }
   for (const button of controls) button.onclick = () => {
+    offset = 0;
+    traceState = { all: false };
     period = button.dataset.range;
     history.replaceState(null, "", "?range=" + period);
     content.replaceChildren();

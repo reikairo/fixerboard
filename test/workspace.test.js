@@ -702,3 +702,86 @@ test("statistics combine active and persisted minutes, exclude query data, and e
   await instance().flush();
   assert.deepEqual(await db.rows("SELECT * FROM tracker_statistics"), []);
 });
+
+test("search traces cover the full range, keep stable pages and avoid request data", async () => {
+  const { statistics } = await import("../src/statistics.ts");
+  const { queryCache } = await import("../src/query-cache.ts");
+  let now = Date.now();
+  const stats = statistics(db, () => now);
+  const cache = queryCache(async () => [1, ...Array(2559).fill(0)]);
+  async function query() {
+    await stats.search("semantic", async (q, t) => {
+      await cache.get(owner, "private phrase", t);
+      await q.rows("SELECT $1::text AS secret_column", ["private argument"], "issuePage");
+    });
+  }
+  await query();
+  const first = (await stats.report("1h")).traces.items[0];
+  assert.equal(first.cache, "miss");
+  assert(first.spans.some(([name]) => name === "model"));
+  now += 60000;
+  await stats.flush();
+  await query();
+  await assert.rejects(stats.search("private mode", async () => { throw Error("private failure"); }, "similar"));
+  for (let i = 0; i < 51; i++) await stats.search("text", async () => {});
+  const { traces } = await stats.report("24h");
+  assert.equal(traces.count, 54);
+  assert.equal(traces.items.length, 50);
+  assert.equal(traces.more, true);
+  const page = (await stats.report("24h", 50)).traces;
+  assert.equal(page.more, false);
+  const items = traces.items.concat(page.items);
+  assert.equal(new Set(items.map(x => x.id)).size, 54);
+  assert(items.some(x => x.id === first.id));
+  assert(items.some(x => x.failed && x.mode === "text" && x.source === "similar"));
+  assert(items.some(x => x.cache === "hit" && !x.spans.some(([s]) => s === "model")));
+  assert(items.every((x, i) => x.us > 0 && (i === 0 || items[i-1].us >= x.us)));
+  for (const x of items) assert.equal(x.us, x.spans.reduce((sum, [, us]) => sum + us, 0));
+  for (const [mode, profile] of Object.entries(traces.profiles)) {
+    const group = items.filter(x => x.mode === mode);
+    assert.equal(profile.count, group.length);
+    assert.equal(Object.values(profile.stages).reduce((s, v) => s + v, 0), group.reduce((s, x) => s + x.us, 0));
+  }
+  await stats.close();
+  const fresh = statistics(db, () => now);
+  assert.deepEqual((await fresh.report("24h")).traces, traces);
+  assert.doesNotMatch(JSON.stringify(await db.rows("SELECT * FROM tracker_search_traces")), /private|secret_column|SELECT/);
+  now += 59 * 60000;
+  assert.equal((await fresh.report("1h")).traces.count, 53);
+  now += 30 * 86400000;
+  await fresh.flush();
+  assert.deepEqual(await db.rows("SELECT * FROM tracker_search_traces"), []);
+});
+
+test("pre-tracing summaries and retried flushes cannot duplicate or invent traces", async () => {
+  const { statistics } = await import("../src/statistics.ts");
+  let now = Date.now();
+  let interrupt = true;
+  const stats = statistics({
+    async rows(sql, args) {
+      const rows = await db.rows(sql, args);
+      if (interrupt && sql.includes("INSERT INTO tracker_search_traces")) {
+        interrupt = false;
+        throw Error("Lost the acknowledgement");
+      }
+      return rows;
+    },
+  }, () => now);
+  await stats.search("text", async () => {});
+  now += 60000;
+  await assert.rejects(stats.flush(), /Lost the acknowledgement/);
+  const retry = await stats.report("1h");
+  assert.equal(retry.traces.items.length, 1);
+  assert.equal(retry.searches.count, 1);
+  await stats.flush();
+  assert.deepEqual((await stats.report("1h")).traces, retry.traces);
+  const [{activity}] = await db.rows("SELECT activity FROM tracker_statistics WHERE activity IS NOT NULL LIMIT 1");
+  delete activity.searches.text.profile;
+  await db.rows("INSERT INTO tracker_statistics(minute,sample_id,activity) VALUES ($1,$2,$3::text::jsonb)",
+    [Math.floor(now/60000), randomBytes(16).toString("hex"), JSON.stringify(activity)]);
+  const report = await stats.report("1h");
+  assert.equal(report.searches.count, 2);
+  assert.deepEqual(report.traces, retry.traces);
+  now += 30 * 86400000;
+  await stats.close();
+});

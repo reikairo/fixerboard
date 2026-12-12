@@ -7,6 +7,7 @@ export type Timing = {
   sharedMs: number;
   sqlMs: number;
   cache?: "hit" | "miss" | "shared";
+  embedding?: (start: number, lookupEnd: number, end: number) => void;
 };
 export function timing(): Timing {
   return { queueMs: 0, modelMs: 0, sharedMs: 0, sqlMs: 0 };
@@ -20,6 +21,7 @@ export function queryCache(encode: EncodeQuery, capacity = 256) {
   return {
     info: () => ({ capacity, entries: ready.size, pending: pending.size }),
     async get(viewer: Viewer, term: string, t: Timing) {
+      const begin = performance.now();
       const scope = viewer.role === "guest" ? viewer.project
         : viewer.role === "maintainer" ? viewer.id : viewer.name;
       const key = hash(JSON.stringify([model, viewer.role, scope, term]));
@@ -28,6 +30,8 @@ export function queryCache(encode: EncodeQuery, capacity = 256) {
         ready.delete(key);
         ready.set(key, entry);
         t.cache = "hit";
+        const end = performance.now();
+        t.embedding?.(begin, end, end);
         return entry;
       }
       const other = pending.get(key);
@@ -35,7 +39,11 @@ export function queryCache(encode: EncodeQuery, capacity = 256) {
       if (other) {
         t.cache = "shared";
         try { return await other; }
-        finally { t.sharedMs = performance.now() - start; }
+        finally {
+          const end = performance.now();
+          t.sharedMs = end - start;
+          t.embedding?.(begin, start, end);
+        }
       }
       t.cache = "miss";
       const work = encode(term, t).then(result => {
@@ -48,7 +56,9 @@ export function queryCache(encode: EncodeQuery, capacity = 256) {
       try { return await work; }
       finally {
         pending.delete(key);
-        t.modelMs = Math.max(0, performance.now() - start - t.queueMs);
+        const end = performance.now();
+        t.modelMs = Math.max(0, end - start - t.queueMs);
+        t.embedding?.(begin, start, end);
       }
     },
   };

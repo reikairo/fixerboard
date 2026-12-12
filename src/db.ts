@@ -3,8 +3,10 @@ import postgres from "postgres";
 
 export type Params = (string | number | boolean | null)[];
 export type Row = Record<string, any>;
+// Static labels only. Profiling must never capture SQL or its parameters.
+export type SearchStatement = "vectorSupport" | "issuePage" | "rankedPage" | "recount" | "lexical" | "nearest" | "statement";
 export interface Query {
-  rows(sql: string, params?: Params): Promise<Row[]>;
+  rows(sql: string, params?: Params, statement?: SearchStatement): Promise<Row[]>;
 }
 export interface Database extends Query {
   transaction<T>(work: (q: Query) => Promise<T>): Promise<T>;

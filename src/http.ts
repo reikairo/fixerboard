@@ -88,7 +88,7 @@ export function server(db: Database, config: Config) {
   function search(viewer: Viewer, params: URLSearchParams, ids?: number[]) {
     if (!params.get("q")) return listIssues(db, viewer, params, ids);
     return stats.search(params.get("mode") || "text", (q, t) =>
-      listIssues(q, viewer, params, ids, cache ? term => cache.get(viewer, term, t) : undefined));
+      listIssues(q, viewer, params, ids, cache ? term => cache.get(viewer, term, t) : undefined), ids ? "selection" : "issues");
   }
   const agentOrigin = config.apiOrigin ?? config.origin;
   const auth = authService(db, config.origin, config.owner, config.bootstrap);
@@ -183,7 +183,8 @@ export function server(db: Database, config: Config) {
       check(v, "Sign in required", 401);
       if (path === "/api/statistics" && get) {
         check(v.role === "owner" || v.role === "agent", "Team access required", 403);
-        return send({ ...await stats.report(url.searchParams.get("range") ?? "24h"), cache: cache?.info() ?? null });
+        return send({ ...await stats.report(url.searchParams.get("range") ?? "24h",
+          integer(url.searchParams.get("offset") ?? 0, 2147483647, 0)), cache: cache?.info() ?? null });
       }
       if (path === "/api/me" && get) return send(config.encodeQuery ? { ...v, semanticSearch: true } : v);
       if (path === "/api/search/coverage" && get && config.encodeQuery) return send(await indexCoverage(db, v));
@@ -294,7 +295,7 @@ export function server(db: Database, config: Config) {
           check(d.model === model, "Embedding model does not match");
         return send(
           await stats.search(d.embedding === undefined ? "text" : "combined",
-            q => similar(q, str(d.project), str(d.query, 2000), d.embedding)),
+            q => similar(q, str(d.project), str(d.query, 2000), d.embedding), "similar"),
         );
       }
       if (path === "/api/issues")

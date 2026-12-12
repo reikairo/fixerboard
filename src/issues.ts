@@ -200,11 +200,11 @@ export async function listIssues(q: Query, v: Viewer, input: URLSearchParams, id
       order.join(",") +
       ",id LIMIT 50 OFFSET " +
       bind((page - 1) * 50),
-    args,
+    args, ranked ? "rankedPage" : "issuePage",
   );
   let total = Number(rows[0]?.result_count || 0);
   if (!rows.length && page > 1) {
-    const [count] = await q.rows(prefix + "SELECT count(*) AS total" + source, args.slice(0, -1));
+    const [count] = await q.rows(prefix + "SELECT count(*) AS total" + source, args.slice(0, -1), "recount");
     total = Number(count.total);
   }
   for (const row of rows) delete row.result_count;

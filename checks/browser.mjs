@@ -672,8 +672,37 @@ try {
     await expect(statsPage.locator("#stats-body table tbody tr")).toHaveCount(3);
     await expect(statsPage.locator("#stats-body svg")).toHaveCount(2);
   }
+  const graph = statsPage.locator(".trace-panel");
+  await expect(graph.getByRole("button", { name: "Slowest" })).toHaveAttribute("aria-pressed", "true");
+  const choice = graph.getByLabel("Choose a request");
+  const traceData = await (await owner.request.get(origin + "/api/statistics")).json();
+  await expect(graph.locator(".trace-summary")).toContainText(traceData.traces.items[0].id.slice(0, 8));
+  await expect(graph.locator(".flame [data-kind=PostgreSQL]").first()).toBeVisible();
+  await graph.getByRole("button", { name: "All requests" }).click();
+  await expect(graph.locator(".trace-summary")).toContainText("Cumulative");
+  await expect(graph.locator(".flame [data-kind=Mode]").first()).toBeVisible();
+  await graph.getByText("Stage timings").click();
+  await graph.locator(".trace-rows button").filter({ hasText: "Model call" }).first().click();
+  await expect(graph.locator(".trace-foot")).toContainText("Zoomed to Model call");
+  await graph.getByRole("button", { name: "Reset zoom" }).click();
+  const cached = traceData.traces.items.find(t => t.cache === "hit");
+  await choice.selectOption(cached.id);
+  await expect(graph.locator(".trace-summary")).toContainText("Cache hit");
+  await expect(graph.locator(".trace-rows")).not.toContainText("Model call");
+  await statsPage.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect(statsPage.locator("#stats-refresh")).toBeEnabled();
+  await expect(choice).toHaveValue(cached.id);
   await statsPage.setViewportSize({ width: 375, height: 800 });
   assert(await statsPage.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  for (let i = 0; i < 51; i++)
+    assert.equal((await owner.request.get(origin + "/api/issues?q=fixture")).status(), 200);
+  await statsPage.locator("#stats-refresh").click();
+  await graph.getByRole("button", { name: "More requests" }).click();
+  await expect(graph.locator(".trace-tools")).toContainText("51–");
+  await expect(graph.locator("[data-view=slowest]")).toHaveAttribute("aria-pressed", "false");
+  await graph.locator("[data-view=slowest]").click();
+  await expect(graph.locator("[data-view=slowest]")).toHaveAttribute("aria-pressed", "true");
+  await expect(graph.locator(".trace-tools")).toContainText("1–50");
   await statsPage.close();
   const path = "/agent/api/statistics?range=1h";
   const seconds = String(Math.floor(Date.now() / 1000)), nonce = randomBytes(24).toString("base64url");
@@ -688,6 +717,9 @@ try {
   assert.equal(stats.range, "1h");
   assert.equal(stats.cache.capacity, 256);
   assert(stats.modes.combined.hit >= 1);
+  assert.equal(stats.traces.count, stats.searches.count);
+  assert(stats.traces.items.some(t => t.spans.some(([stage]) => stage === "vectorSupport")));
+  assert.equal((await owner.request.get(origin + "/api/statistics?offset=-1")).status(), 400);
   assert(!JSON.stringify(stats).includes("Different wording"));
   await page.goto(origin + "/?project=Example+Engine");
   await page.getByLabel("Component", { exact: true }).focus();
