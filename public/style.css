@@ -757,7 +757,7 @@ th .column-sort:only-child {
   .issue-table th:has(.column-sort:only-child) { padding: 0; }
   .issue-table th { white-space: normal; }
   .issue-table td { overflow-wrap: anywhere; }
-  .issue-table .badge { white-space: normal; }
+  .issue-table .badge:not(.open) { white-space: normal; }
   .issue-table .inline-value { max-width: 100%; padding-inline: 0; }
   .issue-table .inline-editor { width: 100%; contain: inline-size; }
   /* Place the sort arrow below its label so an empty arrow takes no column width. */

@@ -332,12 +332,18 @@ try {
           return range.getBoundingClientRect();
         });
       const wrap = button.closest(".table-wrap");
+      const open = wrap.querySelector("td .badge.open");
+      const statusText = document.createRange();
+      statusText.selectNodeContents(open);
+      const statusCell = open.parentElement.getBoundingClientRect();
+      const badge = open.getBoundingClientRect();
       const finding = wrap.querySelector("td.finding");
       const cell = getComputedStyle(finding);
       const title = getComputedStyle(finding.querySelector("a"));
       const ctx = document.createElement("canvas").getContext("2d");
       ctx.font = title.fontWeight + " " + title.fontSize + " " + title.fontFamily;
       return {
+        openFits: statusText.getClientRects().length === 1 && badge.left >= statusCell.left && badge.right <= statusCell.right,
         titleMinimum: 25 * ctx.measureText("0").width,
         titleSpace: finding.getBoundingClientRect().width - parseFloat(cell.paddingLeft) - parseFloat(cell.paddingRight),
         twoLines: wordBounds.length === 2 && wordBounds[1].top >= wordBounds[0].bottom,
@@ -350,6 +356,7 @@ try {
       };
     });
     assert(layout.twoLines, "Project priority should occupy two lines at " + width);
+    assert(layout.openFits, "Open must fit on one line inside its cell at " + width);
     assert(layout.titleSpace + 0.5 >= layout.titleMinimum, "Title column narrower than 25 characters at " + width);
     if (width >= 700) {
       assert(layout.overflow <= 1, "Issue columns overflow at " + width);
