@@ -321,6 +321,7 @@ try {
   const headings = page.locator(".table-wrap thead");
   const priorityHeading = headings.getByRole("button", { name: "Sort by Project priority" });
   const gutters = new Map();
+  const titleShares = new Map();
   function fitsOnOneLine(element) {
     const text = document.createRange();
     text.selectNodeContents(element);
@@ -353,6 +354,7 @@ try {
         openFits: statusText.getClientRects().length === 1 && badge.left >= statusCell.left && badge.right <= statusCell.right,
         titleMinimum: 25 * ctx.measureText("0").width,
         titleSpace: finding.getBoundingClientRect().width - parseFloat(cell.paddingLeft) - parseFloat(cell.paddingRight),
+        titleShare: finding.getBoundingClientRect().width / finding.closest("table").getBoundingClientRect().width,
         twoLines: wordBounds.length === 2 && wordBounds[1].top >= wordBounds[0].bottom,
         gutter: wrap.getBoundingClientRect().left,
         tableWidth: wrap.scrollWidth,
@@ -373,7 +375,10 @@ try {
     }
     if (width === 390) assert(layout.tableWidth - layout.titleMinimum <= 410, "Other compact columns widened");
     gutters.set(width, layout.gutter);
+    titleShares.set(width, layout.titleShare);
   }
+  assert(titleShares.get(1210) >= titleShares.get(1440) && titleShares.get(1000) >= titleShares.get(1210),
+    "The title should retain its share of the table as the available width decreases");
   assert(gutters.get(1440) > gutters.get(1140) && gutters.get(1140) > gutters.get(1000), "List gutters shrink before the table overflows");
   assert(gutters.get(1000) <= 5 && gutters.get(390) <= 5);
   // Measure adjacent widths so a layout jump between two fitting tables is caught.

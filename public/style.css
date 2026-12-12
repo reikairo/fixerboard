@@ -715,6 +715,8 @@ th .column-sort:only-child {
   }
 }
 .issue-table {
+  /* Reserve room for the title and checkbox before sharing space among the other fields. */
+  --field-space: max(0px, calc(100cqw - 18rem));
   --column-padding: clamp(2px, calc(2cqw - 10px), 12px);
 }
 .issue-table :is(th, td),
@@ -743,13 +745,13 @@ th .column-sort:only-child {
 
 /* Column preferences follow the table, while each label still sets its intrinsic minimum. */
 .issue-table th:has(> #all) { width: 1%; }
-.issue-table th:has(> [data-sort="component"]) { width: 13%; }
-.issue-table th:has(> [data-sort="bug_type"]) { width: 10%; }
+.issue-table th:has(> [data-sort="component"]) { width: calc(.16 * var(--field-space)); }
+.issue-table th:has(> [data-sort="bug_type"]) { width: calc(.12 * var(--field-space)); }
 .issue-table th:has(> [data-sort="severity"]),
-.issue-table th:has(> [data-sort="priority"]) { width: min(8cqw, 6rem); }
-.issue-table th:has(> [data-sort="status"]) { width: min(9cqw, 7rem); }
-.issue-table th:has(> [data-sort="assignee"]) { width: 12%; }
-.issue-table th:has(> [data-sort="version"]) { width: 10%; }
+.issue-table th:has(> [data-sort="priority"]) { width: calc(.08 * var(--field-space)); }
+.issue-table th:has(> [data-sort="status"]) { width: calc(.095 * var(--field-space)); }
+.issue-table th:has(> [data-sort="assignee"]) { width: calc(.15 * var(--field-space)); }
+.issue-table th:has(> [data-sort="version"]) { width: calc(.125 * var(--field-space)); }
 .issue-table input[type="checkbox"] {
   width: clamp(16px, calc(40px - 2.5cqw), 24px);
   height: clamp(16px, calc(40px - 2.5cqw), 24px);
