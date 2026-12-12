@@ -777,6 +777,7 @@ function list({ params, key, result, componentsFor, components }) {
     }
     for (const form of app.querySelectorAll(".page-jump")) {
       const input = form.elements.page;
+      input.style.setProperty("--page-number-width", Math.max(3, String(lastPage).length) + "ch");
       input.value = result.page;
       input.setCustomValidity("");
       input.oninput = () => input.setCustomValidity("");

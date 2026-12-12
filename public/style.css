@@ -397,7 +397,9 @@ tbody tr:last-child td {
   gap: 6px;
 }
 .page-jump input {
-  width: 8ch;
+  box-sizing: content-box;
+  width: calc(var(--page-number-width, 3ch) + 1px);
+  font-variant-numeric: tabular-nums;
 }
 .subnav {
   margin: 0 0 18px;

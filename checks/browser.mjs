@@ -480,6 +480,22 @@ try {
     assert.equal(query.get("sort"), "source");
   }
   await verifyPage(1);
+  // Exercise the digit boundaries without inserting thousands of fixture pages.
+  for (const [pages, digits] of [[999, 3], [1000, 4], [10000, 5], [3, 3]]) {
+    await page.route(url => url.pathname === "/api/issues", async route => {
+      const response = await route.fetch();
+      await route.fulfill({ json: { ...await response.json(), total: pages * 50 } });
+    }, { times: 1 });
+    await page.locator("#filters").evaluate(form => form.requestSubmit());
+    await expect(page.locator(".page-jump span")).toHaveText(["of " + pages, "of " + pages]);
+    const widths = await page.locator(".page-jump input").evaluateAll(inputs => inputs.map(input => {
+      const style = getComputedStyle(input);
+      const ctx = document.createElement("canvas").getContext("2d");
+      ctx.font = style.fontSize + " " + style.fontFamily;
+      return parseFloat(style.width) / ctx.measureText("0").width;
+    }));
+    for (const width of widths) assert(width >= digits && width < digits + 0.5);
+  }
   const picked = [1, 2, 3, 4, 5, 51, 52, 53, 54, 55];
   const issueCheckbox = n => page.getByRole("checkbox", { name: "Select PAGE-" + n, exact: true });
   for (const n of picked.slice(0, 5)) await issueCheckbox(n).check();
