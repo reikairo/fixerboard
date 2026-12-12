@@ -172,14 +172,31 @@ try {
   await page.getByRole("button", { name: "Claim issue" }).click();
   await expect(page.getByRole("button", { name: "Defer" })).toBeVisible();
   await page.getByRole("button", { name: "Comment" }).click();
+  const shareNote = page.getByRole("checkbox", { name: "Visible to guests when the issue is shared" });
+  await expect(shareNote).toBeChecked();
+  await shareNote.uncheck();
   await page.getByLabel("Text", { exact: true }).fill("**Internal observation**");
   await page.getByRole("button", { name: "Add" }).click();
   await expect(page.locator(".history strong")).toHaveText("Internal observation");
+  await page.getByRole("button", { name: "Hide from guests", exact: true }).click();
   await page.getByRole("button", { name: "Share with guests" }).click();
   await expect(
     page.getByRole("button", { name: "Hide from guests", exact: true }),
   ).toBeVisible();
   const issueURL = page.url();
+  await page.getByRole("button", { name: "Attach file" }).click();
+  await expect(shareNote).toBeChecked();
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  const uploadFixture = async (filename, visibility) => {
+    const response = await owner.request.post(issueURL.replace("/issues/", "/api/issues/"), {
+      headers: { Origin: origin },
+      data: { action: "attachment", filename, content: "dGVzdA==", ...visibility },
+    });
+    assert.equal(response.status(), 200);
+    return (await response.json()).id;
+  };
+  const publicFile = await uploadFixture("public.txt", {});
+  const privateFile = await uploadFixture("team.txt", { visible: false });
   await page.getByRole("button", { name: "Edit", exact: true }).click();
   await expect(picker).toHaveValue("Search");
   await page.getByRole("button", { name: "Cancel" }).click();
@@ -792,9 +809,9 @@ try {
   const guest = await browser.newContext({ hasTouch: true });
   const reader = await guest.newPage();
   await reader.goto(share);
-  await expect(reader.locator('#filters [name="component"] option')).toHaveText(["All", "Search"]);
+  await expect(reader.locator('#filters [name="component"] option')).toHaveText(["All", "Index", "Search"]);
   await expect(reader.locator("#bulk")).toHaveCount(0);
-  const preview = reader.locator("details[data-issue]").first();
+  const preview = reader.locator(`details[data-issue="${new URL(issueURL).pathname.split("/").pop()}"]`);
   await preview.locator("summary").tap();
   await expect(reader.locator(".last-viewed > .finding > a")).toBeFocused();
   await expect(reader.locator(".issue-preview p code")).toHaveText("LoadFile");
@@ -838,7 +855,12 @@ try {
   await reader
     .getByRole("link", { name: "Search skips the last result" })
     .click();
-  await expect(reader.getByText("No activity yet.")).toBeVisible();
+  await expect(reader.getByRole("link", { name: "public.txt" })).toBeVisible();
+  await expect(reader.getByRole("link", { name: "team.txt" })).toHaveCount(0);
+  const guestFile = await guest.request.get(origin + "/api/files/" + publicFile);
+  assert.equal(guestFile.status(), 200);
+  assert.equal((await guestFile.body()).toString(), "test");
+  assert.equal((await guest.request.get(origin + "/api/files/" + privateFile)).status(), 404);
   assert(!(await reader.getByText("Internal observation").count()));
   const guestSearch =
     origin + "/api/issues?" + new URLSearchParams({ q: "Internal" });

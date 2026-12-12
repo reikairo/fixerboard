@@ -57,7 +57,7 @@ The install step assembles the browser script locally. Run `npm run build:web` a
 
 ## Sharing and GitHub
 
-The owner can create several separately revocable read-only URLs per project. In each card, choose **Share with guests** to include it in the guest list. New cards, comments and attachments are internal by default. The guest view searches only guest-visible content. Copying a link gives its holder read access until revoked. Link tokens travel in the URL fragment and are exchanged for an HTTP-only cookie.
+The owner can create several separately revocable read-only URLs per project. New cards, including imported cards, are visible to guests of their project by default. The owner can choose **Hide from guests** on an individual card. New comments and attachments are visible to guests when the card is shared. Clear the guest visibility checkbox when adding a team-only comment or file. API clients can set `visible` to `false` for the same effect. The guest view searches only guest-visible content. Copying a link gives its holder read access until revoked. Link tokens travel in the URL fragment and are exchanged for an HTTP-only cookie.
 
 Save a GitHub issue as a link or fetch a local snapshot of its description and discussion. Reading the card uses local data. Fetching and refreshing are explicit actions. Anonymous GitHub reads establish whether the source is public at fetch time. A private GitHub token can be used only by the owner. Public snapshots can appear on guest-visible cards. Private snapshots stay internal. An upstream visibility change can only be discovered on refresh.
 

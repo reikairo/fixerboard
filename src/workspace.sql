@@ -24,6 +24,7 @@ ALTER TABLE tracker_issues ADD COLUMN IF NOT EXISTS component text NOT NULL DEFA
 ALTER TABLE tracker_issues ADD COLUMN IF NOT EXISTS severity integer NOT NULL DEFAULT 0 CHECK (severity BETWEEN 0 AND 3);
 ALTER TABLE tracker_issues ADD COLUMN IF NOT EXISTS version text NOT NULL DEFAULT '';
 ALTER TABLE tracker_issues ADD COLUMN IF NOT EXISTS guest_visible boolean NOT NULL DEFAULT false;
+ALTER TABLE tracker_issues ALTER COLUMN guest_visible SET DEFAULT true;
 ALTER TABLE tracker_issues ADD COLUMN IF NOT EXISTS iteration_id integer REFERENCES tracker_iterations;
 ALTER TABLE tracker_issues ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
 ALTER TABLE tracker_issues ADD COLUMN IF NOT EXISTS revision integer NOT NULL DEFAULT 1;

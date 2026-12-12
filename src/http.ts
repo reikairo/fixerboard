@@ -358,7 +358,7 @@ export function server(db: Database, config: Config) {
                 member.name,
                 "file",
                 filename,
-                d.visible === true,
+                d.visible === undefined || d.visible === true,
               );
               await q.rows(
                 "INSERT INTO tracker_files VALUES($1,$2,decode($3,'base64'))",

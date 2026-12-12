@@ -84,8 +84,11 @@ test("batch assignment is atomic, and private comments are absent from guest sea
     { status: 404 },
   );
   assert.equal((await detail(db, owner, id)).issue.assignee, null);
-  await act(one, id, "comment", { body: "internal-words" });
-  await act(one, id, "comment", { body: "shared-words", visible: true });
+  await act(one, id, "comment", { body: "internal-words", visible: false });
+  await act(one, id, "comment", { body: "shared-words" });
+  assert.equal((await detail(db, guest, id)).issue.title, "Window");
+  await act(owner, id, "visibility", { visible: false });
+  await migrate(db);
   await assert.rejects(detail(db, guest, id), { status: 404 });
   await act(owner, id, "visibility", { visible: true });
   const found = await detail(db, guest, id);
@@ -100,7 +103,7 @@ test("batch assignment is atomic, and private comments are absent from guest sea
     ["Renderer", 1],
   ]) {
     assert.equal(
-      (await listIssues(db, guest, new URLSearchParams({ q }))).total,
+      (await listIssues(db, guest, new URLSearchParams({ q }), [id])).total,
       total,
     );
   }
@@ -150,7 +153,7 @@ test("browser search ranks visible current fragments and counts index coverage",
   await act(owner, a.id, "visibility", { visible: true });
   await act(owner, b.id, "visibility", { visible: true });
   const before = await indexCoverage(db, guest);
-  await act(one, b.id, "comment", { body: "Private diagnosis" });
+  await act(one, b.id, "comment", { body: "Private diagnosis", visible: false });
   assert.deepEqual(await indexCoverage(db, guest), before);
   const pending = await backlog(db);
   const embedding = [1, ...Array(2559).fill(0)];

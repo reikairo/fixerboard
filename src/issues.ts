@@ -216,7 +216,7 @@ export async function change(q: Query, m: Member, id: number, d: Row) {
   if (d.action === "comment") {
     const body = str(d.body, 100000);
     return {
-      event: await event(q, id, m.name, "comment", body, d.visible === true),
+      event: await event(q, id, m.name, "comment", body, d.visible === undefined || d.visible === true),
     };
   }
   if (d.action === "edit") {

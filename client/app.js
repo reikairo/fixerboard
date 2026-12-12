@@ -1479,7 +1479,7 @@ async function route(action) {
     return modal(
       "Comment",
       area("body", "Text") +
-        checkbox("visible", "Visible to guests when the issue is shared"),
+        checkbox("visible", "Visible to guests when the issue is shared", true),
       "Add",
       (d) => mutate("comment", { body: d.body, visible: !!d.visible }),
     );
@@ -1487,7 +1487,7 @@ async function route(action) {
     return modal(
       "Attach file",
       field("file", "File (up to 5 MiB)", "", "type=file required") +
-        checkbox("visible", "Visible to guests when the issue is shared"),
+        checkbox("visible", "Visible to guests when the issue is shared", true),
       "Save",
       async (d) => {
         if (d.file.size > 5 * 1024 * 1024 || !d.file.size)
