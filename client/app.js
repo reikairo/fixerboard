@@ -179,6 +179,24 @@ function modal(title, fields, submit, fn) {
 function projectOptions() {
   return projects.map((x) => [x.name, x.name]);
 }
+function bugTypeInput(name, value, listId) {
+  return field(name, "Bug type", value, 'maxlength="120" list="' + listId + '"') +
+    '<datalist id="' + listId + '"></datalist>';
+}
+function suggestBugTypes(input, project) {
+  async function refresh() {
+    const scope = project();
+    input.list.replaceChildren();
+    try {
+      const rows = await api("bug-types?group=project");
+      if (!input.isConnected || scope !== project()) return;
+      const values = new Set(rows.filter(row => !scope || row.project === scope).map(row => row.bug_type));
+      input.list.replaceChildren(...Array.from(values, value => new Option(value, value)));
+    } catch (err) { notice(err); }
+  }
+  input.addEventListener("focus", refresh);
+  if (document.activeElement === input) void refresh();
+}
 async function issueEditor(initial = {}) {
   const components = await api("components");
   const creating = initial.id === undefined;
@@ -197,6 +215,7 @@ async function issueEditor(initial = {}) {
       levels.map((v, i) => [i, v]),
       initial.severity || 0,
     ) +
+    bugTypeInput("bug_type", initial.bug_type, "edit-bug-types") +
     field("version", "Version", initial.version);
   const form = modal(creating ? "New issue" : "Edit", fields, creating ? "Create" : "Save",
     async ({ newComponent, ...data }) => {
@@ -206,6 +225,7 @@ async function issueEditor(initial = {}) {
         await visit(new URL("/issues/" + issue.id, location.origin));
       } else await mutate("edit", data);
     });
+  suggestBugTypes(form.elements.bug_type, () => initial.project || form.elements.project.value);
   const picker = form.elements.namedItem("component");
   const custom = form.elements.namedItem("newComponent");
   picker.onchange = () => {
@@ -377,6 +397,7 @@ const sortFields = {
   title: "Title",
   severity: "Severity",
   component: "Component",
+  bug_type: "Bug type",
   version: "Version",
   status: "Status",
   project: "Project",
@@ -554,6 +575,7 @@ function list({ params, key, result, componentsFor, components }) {
       true,
     );
   const extra =
+    bugTypeInput("bug_type", params.get("bug_type") || "", "filter-bug-types") +
     field("version", "Version", params.get("version")) +
     (authorized()
       ? field("assignee", "Assignee", params.get("assignee")) +
@@ -585,6 +607,7 @@ function list({ params, key, result, componentsFor, components }) {
     '<th><input aria-label="Select this page" id="all" type="checkbox"></th>' +
     sortHeading(["source", "ID"], ["project", "Project"], ["title", "Issue"]) +
     sortHeading(["component", "Component"]) +
+    sortHeading(["bug_type", "Bug type"]) +
     sortHeading(["severity", "Severity"]) +
     (collaborator() ? sortHeading(["priority","Project priority"]) : "") +
     sortHeading(["status", "Status"]) +
@@ -619,6 +642,7 @@ function list({ params, key, result, componentsFor, components }) {
   const pageForm = document.querySelector("#filters");
   const projectPicker = pageForm.elements.project;
   const componentPicker = pageForm.elements.component;
+  suggestBugTypes(pageForm.elements.bug_type, () => projectPicker.value);
   projectPicker.onchange = () => {
     const previous = componentPicker.value;
     const names = componentsFor(projectPicker.value);
@@ -641,7 +665,7 @@ function list({ params, key, result, componentsFor, components }) {
   function syncFilters() {
     projectPicker.value = params.get("project") || "";
     projectPicker.onchange();
-    for (const name of ["component", "q", "mode", "version", "status", "project_state", "severity", "assignee", "iteration"]) {
+    for (const name of ["component", "bug_type", "q", "mode", "version", "status", "project_state", "severity", "assignee", "iteration"]) {
       if (pageForm.elements[name]) pageForm.elements[name].value = params.get(name) || "";
     }
     if (pageForm.elements.free) pageForm.elements.free.checked = params.get("free") === "1";
@@ -704,6 +728,7 @@ function list({ params, key, result, componentsFor, components }) {
       "q",
       "mode",
       "component",
+      "bug_type",
       "version",
       "status",
       "severity",
@@ -919,6 +944,7 @@ function issueRows(rows) {
         '<div class="description-status loading-indicator" role="status" hidden>Loading description…</div><div class="prose"></div>' +
         '<button type="button" class="close-description">Close description</button></div></details></td><td>' +
         esc(r.component || "—") +
+        "</td><td>" + esc(r.bug_type || "—") +
         "</td><td>" +
         esc(levels[r.severity]) +
         (collaborator() ? '</td><td><form class="priority-edit" data-issue="'+r.id+'"><input aria-label="Project priority for '+esc(r.source_id)+'" name="priority" inputmode="decimal" maxlength="80" value="'+esc(r.project_priority ?? "")+'"><button>Save</button></form>' : "") +
@@ -1368,6 +1394,7 @@ function renderIssue(data) {
     kv("Status", r.withdrawn ? "Withdrawn" : statusName[r.status]) +
     kv("Severity", levels[r.severity]) +
     kv("Component", r.component) +
+    kv("Bug type", r.bug_type) +
     kv("Version", r.version) +
     (internal
       ? kv("Assignee", r.assignee) + kv("Next step", r.next_step)
@@ -1405,6 +1432,7 @@ function projectWork(r) {
     r.resolution === "duplicate" ? "Duplicate" : "",
   ].filter(Boolean);
   const actions = [];
+  if (me.role === "maintainer") actions.push(btn("Edit bug type", "bugType"));
   if (open) {
     if (r.project_state !== "review")
       actions.push(
@@ -1545,7 +1573,7 @@ async function mutate(action, params = {}) {
 }
 function bulkFieldDialog() {
   const ids = [...selection];
-  const fields = [["priority", "Project priority"], ["take", "Taken up by project"],
+  const fields = [["priority", "Project priority"], ["bug_type", "Bug type"], ["take", "Taken up by project"],
     ["question", "Information requested"], ["link", "GitHub issue or PR"]];
   if (authorized()) fields.push(["title","Title"], ["description","Description"], ["component","Component"],
     ["version","Version"], ["severity","Severity"], ["iteration","Iteration"]);
@@ -1573,6 +1601,7 @@ function bulkFieldDialog() {
     const key = form.elements.field.value;
     let input;
     switch (key) {
+      case "bug_type": input = bugTypeInput("value", "", "bulk-bug-types"); break;
       case "priority": input = field("value", "Project priority (blank to clear)", "", 'inputmode="decimal" maxlength="80"'); break;
       case "severity": input = select("value","Severity", levels.map((label, i) => [i, label])); break;
       case "visibility": input = select("value","Guest visibility", [["shared","Visible"], ["hidden","Hidden"]]); break;
@@ -1587,6 +1616,7 @@ function bulkFieldDialog() {
         ["assign", "link", "title"].includes(key) ? "required" : "");
     }
     form.querySelector("[data-value]").innerHTML = input;
+    if (key === "bug_type") suggestBugTypes(form.elements.value, () => filter.get("project") || me.project);
   };
   form.elements.field.onchange = render;
   render();
@@ -1718,6 +1748,13 @@ async function route(action) {
       "Link",
       (d) => mutate("link", d),
     );
+  if (key === "bugType") {
+    const form = modal("Edit bug type", bugTypeInput("value", current.issue.bug_type, "edit-bug-types"),
+      "Save", ({value}) => mutate("setField", {field: "bug_type", value}));
+    suggestBugTypes(form.elements.value, () => current.issue.project);
+    form.elements.value.focus();
+    return;
+  }
   if (key === "priority")
     return modal(
       "Project priority",

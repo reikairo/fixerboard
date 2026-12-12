@@ -8,6 +8,7 @@ import {
   batch,
   detail,
   listIssues,
+  listFieldValues,
   resolveSelection,
 } from "../src/issues.ts";
 import { backlog, indexCoverage, saveVectors, similar } from "../src/search.ts";
@@ -459,4 +460,23 @@ test("bulk edits preserve other fields and apply maintainer permissions to every
   await assert.rejects(batch(db,owner,{action:"setField",field:"status",value:"done",ids}),{status:400});
   await db.rows("DELETE FROM tracker_maintainers WHERE id=$1",[account.id]);
   await assert.rejects(batch(db,maintainer,{action:"priority",priority:"5",ids:[a.id]}),{status:403});
+});
+
+test("bug types survive legacy edits, filter lists and only suggest values from visible issues", async () => {
+  const { id } = await create("Range result");
+  const set = (value) => act(owner, id, "setField", {field: "bug_type", value});
+  assert.equal((await detail(db, owner, id)).issue.bug_type, "");
+  await set("  Incorrect result  ");
+  await act(one, id, "edit", {title:"Range result", description:"Updated details"});
+  assert.equal((await detail(db, guest, id)).issue.bug_type, "Incorrect result");
+  const filter = new URLSearchParams({bug_type:"Incorrect result", sort:"-bug_type"});
+  assert.deepEqual((await listIssues(db, guest, filter)).rows.map(r => r.id), [id]);
+  assert.deepEqual(await listFieldValues(db, guest, "bug_type", false), ["Incorrect result"]);
+  await act(owner, id, "visibility", {visible:false});
+  assert.deepEqual(await listFieldValues(db, guest, "bug_type", true), []);
+  assert.equal((await listIssues(db, guest, filter)).total, 0);
+  await assert.rejects(set("x".repeat(121)));
+  const {issue} = await detail(db, owner, id);
+  await batch(db, one, {action:"classify", items:[{id, revision:issue.revision, bug_type:""}]});
+  assert.equal((await detail(db, owner, id)).issue.bug_type, "");
 });

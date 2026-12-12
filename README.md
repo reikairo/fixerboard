@@ -87,13 +87,15 @@ A conflicting claim returns HTTP 409 and identifies the existing assignee. The o
 
 Select issue checkboxes across pages and filters. **List IDs** displays the whole selection, one ID per line, with a copy button. **Select by IDs…** accepts these keys or numeric issue IDs, separated by whitespace, commas or semicolons. Replace the selection or add to it. The board opens the selected issues together. Matching issues are selected even when other keys fail. The result lists missing IDs, IDs without access and ambiguous IDs separately. If nothing matches, the previous selection stays intact. If a source key appears in multiple visible projects, **List IDs** supplies the unique numeric ID with a `#` prefix. Guests can use both directions within their shared project.
 
-**Set field…** applies one value to up to 1,000 selected issues in one transaction. Maintainers can set project priority, mark issues as taken up, request information, or attach a GitHub issue or PR. Team members can also edit issue details and iterations. Owners can assign issues, choose reviewers and change guest visibility. Each issue follows its usual access and workflow checks.
+**Set field…** applies one value to up to 1,000 selected issues in one transaction. Maintainers can set the bug type and project priority, mark issues as taken up, request information, or attach a GitHub issue or PR. Team members can also edit issue details and iterations. Owners can assign issues, choose reviewers and change guest visibility. Each issue follows its usual access and workflow checks.
+
+**Bug type** is an optional label of up to 120 characters. Enter a new type or pick an existing one from the suggestions. The issue list and issue details show the type. Use the column heading to sort or **More filters and sorting** to filter by type. Clearing the field removes the classification.
 
 ### Classify issues in batches
 
 Read `GET /api/issues?project=Workbench&include=description&sort=source&page=1` for up to 50 issues with their descriptions. Member responses include each issue's current revision. Keep the same sort order while paging.
 
-Send up to 1,000 distinct issue IDs to `POST /api/batch` in one transaction. Each item requires its revision and at least one of `component` and `severity`. Omitted fields keep their values. Severity uses 0 (Unrated), 1 (Low), 2 (Medium) and 3 (High).
+Send up to 1,000 distinct issue IDs to `POST /api/batch` in one transaction. Each item requires its revision and at least one of `component`, `bug_type` and `severity`. Omitted fields keep their values. Severity uses 0 (Unrated), 1 (Low), 2 (Medium) and 3 (High).
 
 ```json
 {"action":"classify","items":[{"id":42,"revision":7,"component":"CSV","severity":2},{"id":51,"revision":3,"severity":1}]}

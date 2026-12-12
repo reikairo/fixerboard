@@ -160,8 +160,10 @@ try {
   await picker.selectOption({ label: "Index" });
   await picker.selectOption({ label: "New component…" });
   await page.getByLabel("New component name").fill("Search");
+  await page.getByRole("dialog").getByLabel("Bug type").fill("Incorrect result");
   await page.getByLabel("Version", { exact: true }).last().fill("v1");
   await page.getByRole("button", { name: "Create", exact: true }).click();
+  await expect(page.locator("aside").getByText("Incorrect result", {exact: true})).toBeVisible();
   const prose = page.locator(".card .prose").first();
   await expect(prose.locator("p code")).toHaveText("LoadFile");
   await expect(prose.locator("li strong")).toHaveText("Observed");
@@ -1024,13 +1026,20 @@ try {
   await expect(memberPage.locator("tbody tr")).toHaveCount(2);
   await memberPage.getByRole("button",{name:"Set field…"}).click();
   await expect(memberPage.getByLabel("Field",{exact:true}).locator("option")).toHaveText(
-    ["Project priority","Taken up by project","Information requested","GitHub issue or PR"]);
+    ["Project priority","Bug type","Taken up by project","Information requested","GitHub issue or PR"]);
   await memberPage.getByLabel("Project priority (blank to clear)").fill("2.75");
   await memberPage.locator("dialog").getByRole("button",{name:"Apply"}).click();
   await expect(memberPage.locator("dialog")).not.toBeVisible();
   for (const id of [ownId,secondId]) {
     assert.equal((await (await external.request.get(origin + "/api/issues/" + id)).json()).issue.project_priority,"2.75");
   }
+  await memberPage.getByRole("button",{name:"Set field…"}).click();
+  const typeDialog = memberPage.getByRole("dialog");
+  await typeDialog.getByLabel("Field",{exact:true}).selectOption("bug_type");
+  await typeDialog.getByLabel("Bug type").fill("Incorrect result");
+  await expect(typeDialog.locator("datalist option[value='Incorrect result']")).toHaveCount(1);
+  await typeDialog.getByRole("button",{name:"Apply"}).click();
+  await expect(memberPage.locator("tbody tr").getByText("Incorrect result",{exact:true})).toHaveCount(2);
   await memberPage.goto(origin + "/?q=Maintainer+verification+flow");
   const inline = memberPage.locator('form.priority-edit[data-issue="' + ownId + '"]');
   await inline.locator("input").fill("10.5");
@@ -1043,6 +1052,11 @@ try {
     )
     .toBe("10.5");
   await memberPage.goto(origin + ownPath);
+  await memberPage.getByRole("button",{name:"Edit bug type"}).click();
+  await expect(typeDialog.locator("datalist option[value='Incorrect result']")).toHaveCount(1);
+  await typeDialog.getByLabel("Bug type").fill("Timeout");
+  await typeDialog.getByRole("button",{name:"Save"}).click();
+  await expect(memberPage.locator("aside dd").filter({hasText:"Timeout"})).toBeVisible();
   await memberPage.getByRole("button", { name: "Comment", exact: true }).click();
   await memberPage.getByLabel("Text", { exact: true }).fill("Two paths fixed.");
   await memberPage.getByRole("button", { name: "Add", exact: true }).click();

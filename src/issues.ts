@@ -5,7 +5,7 @@ import { projectScoped, check, integer, RequestError, str, type Maintainer, type
 import { model, rankedSearch, vector } from "./search.ts";
 
 const summary =
-  "id, project, source_id, title, withdrawn, status, component, severity, version";
+  "id, project, source_id, title, withdrawn, status, component, bug_type, severity, version";
 const collaboration = ",project_priority::text AS project_priority,project_state,project_contact,fix_revision,submission,resolution";
 const internal =
   ", verifier, revision, assignee, next_step, iteration_id, guest_visible, updated_at";
@@ -27,15 +27,15 @@ export async function event(
   );
   return row.id;
 }
-export async function listComponents(q: Query, v: Viewer, byProject: boolean) {
+export async function listFieldValues(q: Query, v: Viewer, field: "component" | "bug_type", byProject: boolean) {
   const guest = projectScoped(v);
-  const columns = byProject ? "component, project" : "component";
+  const columns = byProject ? field + ", project" : field;
   const rows = await q.rows(
-    "SELECT DISTINCT " + columns + " FROM tracker_issues WHERE component <> ''" +
+    "SELECT DISTINCT " + columns + " FROM tracker_issues WHERE " + field + " <> ''" +
       (guest ? " AND project=$1 AND guest_visible" : "") + " ORDER BY " + columns,
     guest ? [v.project] : [],
   );
-  return byProject ? rows : rows.map((row) => row.component);
+  return byProject ? rows : rows.map((row) => row[field]);
 }
 
 // Accept the same public keys that the list displays. Numeric row IDs also
@@ -91,6 +91,7 @@ export async function listIssues(q: Query, v: Viewer, input: URLSearchParams, id
   const fields: Record<string, string> = {
     project: "project",
     component: "component",
+    bug_type: "bug_type",
     version: "version",
   };
   if (!projectScoped(v))
@@ -141,6 +142,7 @@ export async function listIssues(q: Query, v: Viewer, input: URLSearchParams, id
     id: "id",
     severity: "severity",
     component: "component",
+    bug_type: "bug_type",
     project: "project",
     status: "CASE WHEN withdrawn THEN 'Withdrawn' WHEN status='active' THEN 'In progress' WHEN status='deferred' THEN 'Deferred' WHEN status='done' THEN 'Done' ELSE 'Open' END",
     version: "version",
@@ -233,7 +235,7 @@ export async function createIssue(q: Query, m: Member, data: Row) {
     404,
   );
   const [issue] = await q.rows(
-    "INSERT INTO tracker_issues(project,source_id,title,description,component,severity,version) VALUES($1,'FB-'||nextval('tracker_source_seq'),$2,$3,$4,$5,$6) RETURNING id",
+    "INSERT INTO tracker_issues(project,source_id,title,description,component,severity,version,bug_type) VALUES($1,'FB-'||nextval('tracker_source_seq'),$2,$3,$4,$5,$6,$7) RETURNING id",
     [
       project,
       title,
@@ -241,6 +243,7 @@ export async function createIssue(q: Query, m: Member, data: Row) {
       str(data.component ?? "", 120, false),
       integer(data.severity ?? 0, 3, 0),
       str(data.version ?? "", 120, false),
+      str(data.bug_type ?? "", 120, false),
     ],
   );
   await event(q, issue.id, m.name, "created", "Issue created");
@@ -262,6 +265,12 @@ export async function change(q: Query, m: Member | Maintainer, id: number, d: Ro
   if (projectActions.has(d.action)) {
     const message = await projectAction(q,m,old,d);
     return message ? {event: await event(q,id,by,d.action,message,d.action !== "reviewer")} : {ok:true};
+  }
+  if (d.action === "setField" && d.field === "bug_type") {
+    const value = str(d.value, 120, false);
+    if (value === old.bug_type) return { ok: true };
+    await q.rows("UPDATE tracker_issues SET bug_type=$2 WHERE id=$1", [id, value]);
+    return { event: await event(q, id, by, "bug_type", "Bug type: " + (old.bug_type || "Unset") + " → " + (value || "Unset"), true) };
   }
   if (m.role === "maintainer") check(d.action === "comment", "Team access required",403);
   if (d.action === "comment") {
@@ -287,8 +296,8 @@ export async function change(q: Query, m: Member | Maintainer, id: number, d: Ro
       version = str(d.version ?? "", 120, false),
       severity = integer(d.severity ?? 0, 3, 0);
     await q.rows(
-      "UPDATE tracker_issues SET title=$2,description=$3,component=$4,severity=$5,version=$6 WHERE id=$1",
-      [id, title, description, component, severity, version],
+      "UPDATE tracker_issues SET title=$2,description=$3,component=$4,severity=$5,version=$6,bug_type=$7 WHERE id=$1",
+      [id, title, description, component, severity, version, str(d.bug_type ?? old.bug_type, 120, false)],
     );
     return {
       event: await event(
@@ -301,6 +310,7 @@ export async function change(q: Query, m: Member | Maintainer, id: number, d: Ro
             title: old.title,
             description: old.description,
             component: old.component,
+            bug_type: old.bug_type,
             severity: old.severity,
             version: old.version,
           },
@@ -426,23 +436,24 @@ export async function change(q: Query, m: Member | Maintainer, id: number, d: Ro
 async function classifyBatch(db: Database, member: Member, items: unknown) {
   check(Array.isArray(items) && items.length > 0 && items.length <= 1000,
     "Provide 1 to 1,000 issue updates");
-  const patches = new Map<number, { revision: number; component?: string; severity?: number }>();
+  const patches = new Map<number, { revision: number; component?: string; bug_type?: string; severity?: number }>();
   for (const item of items) {
     check(item && typeof item === "object" && !Array.isArray(item), "Expected an issue update");
     const id = integer(item.id);
     check(!patches.has(id), "Duplicate issue ID: " + id);
-    check(Object.keys(item).every((key) => ["id", "revision", "component", "severity"].includes(key)),
+    check(Object.keys(item).every((key) => ["id", "revision", "component", "bug_type", "severity"].includes(key)),
       "Unknown classification field for issue " + id);
-    check(item.component !== undefined || item.severity !== undefined, "Missing classification for issue " + id);
+    check(item.component !== undefined || item.bug_type !== undefined || item.severity !== undefined, "Missing classification for issue " + id);
     patches.set(id, {
       revision: integer(item.revision),
       component: item.component === undefined ? undefined : str(item.component, 120, false),
+      bug_type: item.bug_type === undefined ? undefined : str(item.bug_type, 120, false),
       severity: item.severity === undefined ? undefined : integer(item.severity, 3, 0),
     });
   }
   return db.transaction(async (q) => {
     const rows = await q.rows(
-      `SELECT id,revision,component,severity FROM tracker_issues
+      `SELECT id,revision,component,bug_type,severity FROM tracker_issues
        WHERE id IN (SELECT value::bigint FROM jsonb_array_elements_text($1::text::jsonb))
        ORDER BY id FOR UPDATE`, [JSON.stringify([...patches.keys()])]);
     if (rows.length !== patches.size) {
@@ -459,12 +470,14 @@ async function classifyBatch(db: Database, member: Member, items: unknown) {
       const id = Number(row.id);
       const patch = patches.get(id)!;
       const component = patch.component ?? row.component;
+      const bugType = patch.bug_type ?? row.bug_type;
       const severity = patch.severity ?? row.severity;
       const changes: string[] = [];
       if (component !== row.component) changes.push("Component: " + (row.component || "—") + " → " + (component || "—"));
+      if (bugType !== row.bug_type) changes.push("Bug type: " + (row.bug_type || "—") + " → " + (bugType || "—"));
       if (severity !== row.severity) changes.push("Severity: " + labels[row.severity] + " → " + labels[severity]);
       if (!changes.length) continue;
-      await q.rows("UPDATE tracker_issues SET component=$2,severity=$3 WHERE id=$1", [id, component, severity]);
+      await q.rows("UPDATE tracker_issues SET component=$2,severity=$3,bug_type=$4 WHERE id=$1", [id, component, severity, bugType]);
       await event(q, id, member.name, "classified", changes.join("\n"));
       updated++;
     }
@@ -473,7 +486,7 @@ async function classifyBatch(db: Database, member: Member, items: unknown) {
 }
 export async function batch(db: Database, m: Member | Maintainer, d: Row) {
   if (m.role === "maintainer") {
-    check(["priority", "take", "question", "link"].includes(d.action), "Team access required", 403);
+    check((d.action === "setField" && d.field === "bug_type") || ["priority", "take", "question", "link"].includes(d.action), "Team access required", 403);
   } else if (d.action === "classify") return classifyBatch(db, m, d.items);
   check(
     Array.isArray(d.ids) && d.ids.length > 0 && d.ids.length <= 1000,

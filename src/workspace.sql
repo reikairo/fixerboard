@@ -21,6 +21,7 @@ ALTER TABLE tracker_issues ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT
 ALTER TABLE tracker_issues ADD COLUMN IF NOT EXISTS assignee text;
 ALTER TABLE tracker_issues ADD COLUMN IF NOT EXISTS next_step text NOT NULL DEFAULT '';
 ALTER TABLE tracker_issues ADD COLUMN IF NOT EXISTS component text NOT NULL DEFAULT '';
+ALTER TABLE tracker_issues ADD COLUMN IF NOT EXISTS bug_type text NOT NULL DEFAULT '';
 ALTER TABLE tracker_issues ADD COLUMN IF NOT EXISTS severity integer NOT NULL DEFAULT 0 CHECK (severity BETWEEN 0 AND 3);
 ALTER TABLE tracker_issues ADD COLUMN IF NOT EXISTS version text NOT NULL DEFAULT '';
 ALTER TABLE tracker_issues ADD COLUMN IF NOT EXISTS guest_visible boolean NOT NULL DEFAULT false;

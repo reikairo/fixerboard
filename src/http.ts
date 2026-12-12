@@ -14,7 +14,7 @@ import {
   event,
   listIssues,
   resolveSelection,
-  listComponents,
+  listFieldValues,
 } from "./issues.ts";
 import {
   attachSnapshot,
@@ -178,8 +178,8 @@ export function server(db: Database, config: Config) {
             ? [{ name: v.project }]
             : await db.rows("SELECT name, ARRAY(SELECT prefix FROM tracker_report_prefixes WHERE project=name ORDER BY prefix) AS prefixes FROM tracker_projects ORDER BY name"),
         );
-      if (path === "/api/components" && get)
-        return send(await listComponents(db, v, url.searchParams.get("group") === "project"));
+      if (get && (path === "/api/components" || path === "/api/bug-types"))
+        return send(await listFieldValues(db, v, path === "/api/components" ? "component" : "bug_type", url.searchParams.get("group") === "project"));
       if (path === "/api/issues" && get)
         return send(await listIssues(db, v, url.searchParams, undefined, config.encodeQuery));
       const match = /^\/api\/issues\/(\d+)$/.exec(path);
