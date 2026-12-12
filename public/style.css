@@ -788,3 +788,22 @@ button.primary:focus-visible {
 .editable-description:is(:hover, :focus-visible) { outline: 1px dashed currentColor; outline-offset: 2px; }
 [data-inline="description"] textarea { width: 100%; min-height: 12rem; resize: vertical; }
 .inline-control { max-width: 100%; }
+.inline-editor {
+  display: inline-grid;
+  max-width: 100%;
+  vertical-align: middle;
+}
+[data-inline="description"] .inline-editor { display: grid; }
+.inline-editor > * { grid-area: 1 / 1; }
+.inline-control[aria-busy] { padding-inline-end: 2rem; }
+select.inline-control[aria-busy] { appearance: none; }
+.inline-saving {
+  justify-self: end;
+  align-self: center;
+  margin-inline-end: .5rem;
+  pointer-events: none;
+}
+[data-inline="description"] .inline-saving {
+  align-self: start;
+  margin-block-start: .25rem;
+}

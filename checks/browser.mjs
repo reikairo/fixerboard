@@ -224,8 +224,12 @@ try {
   const detailVersion = page.locator('[data-inline="version"]');
   await detailVersion.getByRole("button").click();
   await detailVersion.getByRole("textbox").fill("stale draft");
+  await page.evaluate(trackLoading, {
+    status: '[data-inline="version"] .inline-saving', content: '[data-inline="version"] input',
+  });
   await detailVersion.getByRole("textbox").press("Tab");
   await expect(detailVersion.getByRole("alert")).toContainText("This issue has changed");
+  await checkLoading(page);
   await expect(detailVersion.getByRole("textbox")).toHaveValue("stale draft");
   await detailVersion.getByRole("textbox").press("Escape");
   await expect(detailVersion.getByRole("button")).toHaveText("v1");
@@ -1097,11 +1101,18 @@ try {
     await firstEditor.fill("10,5");
     await secondPriority.getByRole("button").click();
     await priorityPosted.promise;
+    const saving = firstPriority.getByRole("status", { name: "Saving project priority" });
+    await expect(saving).toBeVisible();
+    assert.equal(await saving.evaluate(el => getComputedStyle(el, "::before").animationName), "description-spin");
+    // Keep the response pending past the minimum visible time.
+    await memberPage.waitForTimeout(400);
+    await expect(saving).toBeVisible();
     await expect(firstEditor).toHaveAttribute("readonly", "");
     await expect(firstPriority.getByRole("button")).toHaveCount(0);
     await expect(secondEditor).toBeFocused();
   } finally { releasePriority.resolve(); }
   await expect(firstPriority.getByRole("button")).toHaveText("10.5");
+  await expect(firstPriority.getByRole("status")).toHaveCount(0);
   assert.equal(await readPriority(ownId), "10.5");
   assert.equal(writes, 1);
   await expect(secondEditor).toBeFocused();
@@ -1111,8 +1122,12 @@ try {
   await expect(secondEditor).toHaveValue("invalid");
   assert.equal(await readPriority(secondId), "2.75");
   await secondEditor.fill("0");
+  await memberPage.evaluate(trackLoading, {
+    status: ".inline-saving", content: ".priority-cell input[aria-busy]",
+  });
   await secondEditor.press("Tab");
   await expect(secondPriority.getByRole("button")).toHaveText("0");
+  await checkLoading(memberPage);
   assert.equal(await readPriority(secondId), "0");
   await secondPriority.getByRole("button").click();
   await secondEditor.fill("");

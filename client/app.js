@@ -1071,7 +1071,10 @@ function editField(cell, button, r, key) {
   input.value = previous;
   if (key === "project_priority") input.inputMode = "decimal";
   input.setAttribute("aria-label", fieldLabels[key] + " for " + r.source_id);
-  cell.replaceChildren(input);
+  const editor = document.createElement("span");
+  editor.className = "inline-editor";
+  editor.append(input);
+  cell.replaceChildren(editor);
   if (key === "bug_type" || key === "component") {
     const list = document.createElement("datalist");
     list.id = "options-" + key + "-" + r.id;
@@ -1115,7 +1118,15 @@ function editField(cell, button, r, key) {
     else input.readOnly = true;
     input.setAttribute("aria-busy", "true");
     input.removeAttribute("aria-invalid");
-    const request = saveInline(r, fieldRequest(key, value));
+    input.removeAttribute("aria-describedby");
+    cell.querySelector("[role=alert]")?.remove();
+    const indicator = document.createElement("span");
+    indicator.className = "inline-saving loading-indicator";
+    indicator.setAttribute("role", "status");
+    indicator.setAttribute("aria-label", "Saving " + fieldLabels[key].toLowerCase());
+    editor.append(indicator);
+    const minimum = minimumLoadingTime();
+    const request = saveInline(r, fieldRequest(key, value)).finally(() => minimum);
     inlineWrites.add(request);
     try {
       const saved = await request;
@@ -1138,6 +1149,7 @@ function editField(cell, button, r, key) {
       input.setAttribute("aria-describedby", message.id);
       input.setAttribute("aria-invalid", "true");
     } finally {
+      indicator.remove();
       inlineWrites.delete(request);
       saving = false;
       if (choices) input.disabled = false;
