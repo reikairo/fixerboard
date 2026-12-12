@@ -104,6 +104,23 @@ async function checkSelectionEdits(owner, origin) {
   const a = await pick(1).getAttribute("data-id"), b = await pick(2).getAttribute("data-id");
   await pick(1).check();
   const resolve = origin + "/api/issues/resolve";
+  const delayedList = Promise.withResolvers();
+  await page.route(resolve, async route => {
+    await delayedList.promise;
+    await route.continue();
+  }, { times: 1 });
+  const listing = page.waitForRequest(resolve);
+  try {
+    await page.locator('[data-action="listIds"]').click();
+    await listing;
+    await page.locator('[data-action="selectIds"]').click();
+    await dialog.locator("[name=references]").fill("PAGE-2, PAGE-3");
+  } finally {
+    delayedList.resolve();
+  }
+  await expect(page.locator('[data-action="listIds"]')).toBeEnabled();
+  await expect(dialog.locator("[name=references]")).toHaveValue("PAGE-2, PAGE-3");
+  await page.keyboard.press("Escape");
   const release = Promise.withResolvers();
   await page.route(resolve, async route => {
     const response = await route.fetch();
@@ -343,6 +360,49 @@ async function checkDraftAndImport(owner, origin, db) {
     assert.equal(snapshots.length, 1);
     assert.equal(snapshots[0].payload.body, "Copied text");
     assert.equal(snapshots[0].payload.comments[0].body, "Discussion body");
+    const share = await owner.request.post(endpoint, {
+      headers: { Origin: origin },
+      data: { action: "snapshotVisibility", snapshot: snapshots[0].id, visible: true },
+    });
+    assert.equal(share.status(), 200);
+    const first = await owner.newPage(), second = await owner.newPage();
+    const refresh = tab => tab.getByRole("button", { name: "Refresh copy" });
+    const hide = first.getByRole("button", { name: "Hide copy from guests" });
+    for (const tab of [first, second]) await tab.goto(origin + "/issues/" + original.id);
+    await expect(hide).toBeVisible();
+    const pending = Promise.withResolvers(), release = Promise.withResolvers();
+    let version = "Earlier";
+    globalThis.fetch = async url => {
+      if (version === "Missing") return new Response(null, { status: 404 });
+      if (String(url).includes("/comments")) {
+        if (version === "Earlier") {
+          pending.resolve();
+          await release.promise;
+        }
+        return Response.json([]);
+      }
+      return Response.json({ title: version, state: "open", labels: [] });
+    };
+    const earlier = first.waitForResponse(origin + "/api/github");
+    try {
+      await refresh(first).click();
+      await pending.promise;
+      version = "Later";
+      await refresh(second).click();
+      await expect(second.getByRole("link", { name: "Later" })).toBeVisible();
+    } finally {
+      release.resolve();
+    }
+    assert.equal((await earlier).status(), 409);
+    await expect(first.getByRole("link", { name: "Later" })).toBeVisible();
+    assert.equal((await detail()).snapshots[0].payload.title, "Later");
+    version = "Missing";
+    await refresh(first).click();
+    await expect(first.locator("article.history .meta")).toContainText("Internal copy");
+    await expect(hide).toHaveCount(0);
+    assert.equal((await detail()).snapshots[0].guest_visible, false);
+    await first.close();
+    await second.close();
   } finally {
     globalThis.fetch = originalFetch;
   }

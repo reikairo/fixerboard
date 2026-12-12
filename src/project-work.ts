@@ -15,6 +15,12 @@ export const projectActions = new Set([
   "reviewer",
 ]);
 
+// Imported source IDs have no fixed width. Accept numeric IDs with or without #.
+export function issueReference(value: unknown) {
+  const key = str(value, Number.MAX_SAFE_INTEGER).toUpperCase();
+  return /^#?\d+$/.test(key) ? key.replace(/^#/, "").replace(/^0+(?=\d)/, "") : key;
+}
+
 function githubLink(value: unknown) {
   const text = str(value, 500);
   const pull = /\/pull\/[1-9][0-9]*\/?$/.test(text);
@@ -110,7 +116,7 @@ export async function projectAction(
       );
     }
     case "duplicate": {
-      const target = str(String(data.target ?? ""), 120).toUpperCase();
+      const target = issueReference(String(data.target ?? ""));
       const [canonical] = await q.rows(
         "SELECT id,source_id FROM tracker_issues WHERE (source_id=$1 OR id::text=$1) AND project=$2 AND resolution<>'duplicate' AND (NOT $3::boolean OR guest_visible)",
         [target, issue.project, issue.guest_visible],

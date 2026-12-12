@@ -2,6 +2,7 @@ import { test, after, before } from "node:test";
 import assert from "node:assert/strict";
 import { generateKeyPairSync, sign, randomBytes } from "node:crypto";
 import { openDatabase, migrate } from "../src/db.ts";
+import { parseReport } from "../src/catalog.ts";
 import {
   change,
   changeWithRevision,
@@ -346,6 +347,31 @@ test("maintainer writes check the visible revision under lock and return its rep
   assert.equal(current.project_priority, "23.01");
 });
 
+test("a stale maintainer cannot remove a replacement link with a different note", async () => {
+  const maint = { role: "maintainer", id: 123, name: "Project contributor", project };
+  const { id } = await create("Link replacement");
+  const url = "https://github.com/example/repo/issues/40";
+  await act(owner, id, "link", { url, note: "Earlier" });
+  const { revision } = (await detail(db, maint, id)).issue;
+  await act(owner, id, "unlink", { url });
+  await act(owner, id, "link", { url, note: "Updated" });
+  await assert.rejects(act(maint, id, "unlink", { url, revision }), { status: 409 });
+  const current = await detail(db, maint, id);
+  assert.deepEqual(current.links, [{ url, note: "Updated" }]);
+  const list = await listIssues(db, maint, new URLSearchParams(), [id]);
+  assert.equal(list.rows[0].revision, current.issue.revision);
+  await act(maint, id, "unlink", { url, revision: current.issue.revision });
+  assert.deepEqual((await detail(db, maint, id)).links, []);
+});
+
+test("comments retain Markdown whitespace but reject blank text", async () => {
+  const { id } = await create("Code sample");
+  const body = "    alpha()\n    beta()  ";
+  await act(one, id, "comment", { body });
+  assert.equal((await detail(db, guest, id)).history.at(-1).body, body);
+  await assert.rejects(act(one, id, "comment", { body: " \n  " }), { status: 400 });
+});
+
 test("maintainer proposals keep original issue data and require independent, revision-bound verification", async () => {
   const maint = { role: "maintainer", id: 123, name: "Alpha", project };
   const { id } = await create("Bounds check");
@@ -471,6 +497,22 @@ test("selection round trips beyond one page, including duplicate source keys and
   assert.deepEqual(limited.denied, ["#" + hidden, "#" + foreign.id]);
 });
 
+test("selection and duplicate closure accept long imported keys and # row IDs", async () => {
+  const key = "ENG-" + "1".repeat(205);
+  const [record] = parseReport("## " + key + ". Long ID\nBody", () => project);
+  const [target] = await db.rows(
+    "INSERT INTO tracker_issues(project,source_id,title,description) VALUES($1,$2,$3,$4) RETURNING id",
+    [record.project, record.source_id, record.title, record.description]);
+  const exported = await resolveSelection(db, owner, ["#" + target.id]);
+  assert.equal(exported.issues[0].identifier, key);
+  assert.deepEqual(await resolveSelection(db, owner, [key]), exported);
+  for (const reference of [key, "#" + target.id]) {
+    const { id } = await create("Same issue");
+    await act(owner, id, "duplicate", { target: reference, note: "Same cause" });
+    assert.equal((await detail(db, owner, id)).issue.resolution, "duplicate");
+  }
+});
+
 test("bulk edits preserve other fields and apply maintainer permissions to every issue atomically", async () => {
   const a = await create("A title"), b = await create("B title");
   const ids = [a.id, b.id];
@@ -478,6 +520,10 @@ test("bulk edits preserve other fields and apply maintainer permissions to every
   const maintainer = { ...account, name:"Batch maintainer", project, role:"maintainer" };
   const preview = await previewBatch(db, maintainer, ids);
   assert.deepEqual(Object.keys(preview), ["selectionRevision"]);
+  await act(owner, a.id, "comment", { body: "Internal only", visible: false });
+  const priorityEdit = { action: "priority", priority: "18", ids, ...preview };
+  assert.deepEqual(await batch(db, maintainer, priorityEdit), { updated: 2, unchanged: 0 });
+  await assert.rejects(batch(db, maintainer, priorityEdit), { status: 409 });
   const update = {action:"setField", field:"component", value:"Delivery", ids};
   await act(one, a.id, "setField", {field:"component", value:"Delivery"});
   const before = (await detail(db, owner, a.id)).issue.revision;

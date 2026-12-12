@@ -1,4 +1,4 @@
-import { projectAction, projectActions } from "./project-work.ts";
+import { issueReference, projectAction, projectActions } from "./project-work.ts";
 import type { Database, Params, Query, Row } from "./db.ts";
 import { projectScoped, check, hash, integer, RequestError, str, type Maintainer, type Member, type Viewer } from "./input.ts";
 
@@ -12,7 +12,9 @@ const internal =
 // Only changes visible to the project should invalidate a maintainer's form.
 // The submission number distinguishes repeated submissions of the same commit.
 const projectRevision = `md5(jsonb_build_array(id,title,description,withdrawn,status,component,bug_type,
-  severity,version,project_priority::text,project_state,project_contact,fix_revision,submission,resolution)::text)`;
+  severity,version,project_priority::text,project_state,project_contact,fix_revision,submission,resolution,
+  (SELECT jsonb_agg(jsonb_build_array(l.url,l.note) ORDER BY l.url)
+   FROM tracker_issue_links l WHERE l.issue_id=id))::text)`;
 function viewerFields(viewer: Viewer) {
   if (viewer.role === "guest") return "";
   return collaboration + (viewer.role === "maintainer" ? ", " + projectRevision + " AS revision" : internal);
@@ -51,8 +53,8 @@ export async function listFieldValues(q: Query, v: Viewer, field: "component" | 
 export async function resolveSelection(q: Query, viewer: Viewer, input: unknown) {
   check(Array.isArray(input), "Expected a list of issue IDs");
   const keys = [...new Set(input.map(value => {
-    const key = str(value, 200).toUpperCase();
-    return /^#?\d+$/.test(key) ? "#" + key.replace(/^#/, "").replace(/^0+(?=\d)/, "") : key;
+    const key = issueReference(value);
+    return /^\d+$/.test(key) ? "#" + key : key;
   }))];
   const scope = projectScoped(viewer);
   const rows = await q.rows(
@@ -286,22 +288,25 @@ export async function change(q: Query, m: Member | Maintainer, id: number, d: Ro
       `SELECT id FROM tracker_issues WHERE id=$1 OR
        (project=(SELECT project FROM tracker_issues WHERE id=$1) AND (source_id=$2 OR id::text=$2))
        ORDER BY id FOR UPDATE`,
-      [id, str(String(d.target ?? ""), 120).toUpperCase()],
+      [id, issueReference(String(d.target ?? ""))],
     );
   }
   const [old] = await q.rows(
-    "SELECT *, project_priority::text AS priority_before" +
-      (m.role === "maintainer" ? ", " + projectRevision + " AS project_revision" : "") +
-      " FROM tracker_issues WHERE id=$1" + (m.role === "maintainer" ? " AND guest_visible AND project=$2" : "") + " FOR UPDATE",
+    "SELECT *, project_priority::text AS priority_before FROM tracker_issues WHERE id=$1" + (m.role === "maintainer" ? " AND guest_visible AND project=$2" : "") + " FOR UPDATE",
     m.role === "maintainer" ? [id,m.project] : [id],
   );
   check(old, "Issue not found", 404);
-  if (d.revision !== undefined)
+  if (d.revision !== undefined) {
+    // Read links in a fresh statement after acquiring the issue lock.
+    const expected = m.role === "maintainer"
+      ? (await q.rows("SELECT " + projectRevision + " AS revision FROM tracker_issues WHERE id=$1", [id]))[0].revision
+      : Number(old.revision);
     check(
-      m.role === "maintainer" ? d.revision === old.project_revision : Number(old.revision) === integer(d.revision),
+      expected === (m.role === "maintainer" ? d.revision : integer(d.revision)),
       "This issue has changed. Refresh it and try again.",
       409,
     );
+  }
   const by = m.role === "maintainer" ? m.name + " (project maintainer)" : m.name;
   if (d.action === "priority") {
     const raw = d.priority;
@@ -333,9 +338,9 @@ export async function change(q: Query, m: Member | Maintainer, id: number, d: Ro
   }
   if (m.role === "maintainer") check(d.action === "comment", "Team access required",403);
   if (d.action === "comment") {
-    const body = str(d.body, 100000);
+    str(d.body, 100000); // Validate without trimming Markdown indentation or hard breaks.
     return {
-      event: await event(q, id, by, "comment", body, m.role === "maintainer" || d.visible === undefined || d.visible === true),
+      event: await event(q, id, by, "comment", d.body, m.role === "maintainer" || d.visible === undefined || d.visible === true),
     };
   }
   if (d.action === "setField") {
@@ -545,12 +550,17 @@ function batchIds(input: unknown) {
 // Keep individual internal revision numbers out of the maintainer response.
 async function selectionRevision(q: Query, member: Member | Maintainer, ids: number[], lock: boolean) {
   const scoped = member.role === "maintainer";
-  const rows = await q.rows(
-    "SELECT id,revision FROM tracker_issues WHERE id IN (SELECT value::bigint FROM jsonb_array_elements_text($1::text::jsonb))" +
-      (scoped ? " AND guest_visible AND project=$2" : "") + " ORDER BY id" + (lock ? " FOR UPDATE" : ""),
-    scoped ? [JSON.stringify(ids), member.project] : [JSON.stringify(ids)],
-  );
-  check(rows.length === ids.length, "Some selected issues are no longer available. Review your selection.", 404);
+  const source = " FROM tracker_issues WHERE id IN (SELECT value::bigint FROM jsonb_array_elements_text($1::text::jsonb))" +
+    (scoped ? " AND guest_visible AND project=$2" : "") + " ORDER BY id";
+  const args = scoped ? [JSON.stringify(ids), member.project] : [JSON.stringify(ids)];
+  const unavailable = "Some selected issues are no longer available. Review your selection.";
+  if (lock && scoped) {
+    const locked = await q.rows("SELECT id" + source + " FOR UPDATE", args);
+    check(locked.length === ids.length, unavailable, 404);
+  }
+  const rows = await q.rows("SELECT id," + (scoped ? projectRevision + " AS revision" : "revision") +
+    source + (lock && !scoped ? " FOR UPDATE" : ""), args);
+  check(rows.length === ids.length, unavailable, 404);
   return hash(JSON.stringify(rows.map(row => [String(row.id), row.revision])));
 }
 

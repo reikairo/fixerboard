@@ -89,7 +89,7 @@ Select issue checkboxes across pages and filters. **List IDs** displays the whol
 
 **Set field…** applies one value to up to 1,000 selected issues in one transaction. Maintainers can set the bug type and project priority, mark issues as taken up, request information, or attach a GitHub issue or PR. Team members can also edit issue details and iterations. Owners can assign issues, choose reviewers and change guest visibility. Each issue follows its usual access and workflow checks.
 
-Opening **Set field…** records the revisions of all selected issues across pages. If any issue changes before you apply the edit, the whole operation stops and the draft stays in the dialog. Review the latest issues before reopening the form.
+Opening **Set field…** records the revisions of all selected issues across pages. If any revision changes before you apply the edit, the whole operation stops and the draft stays in the dialog. Review the latest issues before reopening the form. For maintainers, a private team comment leaves both single and bulk edits valid.
 
 API clients can use the same check by posting `{"ids":[42,51]}` to `/api/batch/preview` and including the returned `selectionRevision` with the same IDs in a bulk field request to `/api/batch`. A changed selection or revision returns HTTP 409. Classification requests use the individual revisions described below.
 
@@ -190,4 +190,8 @@ Choose **Submit fix for verification** to name the commit or version, describe t
 
 For the API, POST actions on the issue as before. Use `priority` with a decimal string or null, `link` or `unlink` with a GitHub URL, and `submit` with `fix_revision`, `note` and an optional `url`. List the verification queue with `GET /api/issues?project_state=review`. Re-read the card before recording a decision. Both `return` and `done` take the observed `submission` number and a nonempty `note`. For `done`, include the verified `fix_revision` as well.
 
-To prevent stale edits, send the `revision` from the issue list or detail response with your action. Maintainers receive an opaque string that tracks project-visible fields and the submission number. Private comments leave it unchanged. Set `returnRevision` to `true` to receive the new revision on success. On HTTP 409, review the latest issue before retrying. The browser sends the revision automatically and keeps your draft on conflict.
+To prevent stale edits, send the `revision` from the issue list or detail response with your action. Maintainers receive an opaque string that tracks project-visible fields, GitHub links and their notes, and the submission number. Private comments leave it unchanged. Set `returnRevision` to `true` to receive the new revision on success. On HTTP 409, review the latest issue before retrying. The browser sends the revision automatically and keeps your draft on conflict.
+
+**Close as duplicate** accepts a source ID such as `ENG-001` or a numeric row ID such as `#42` or `42`. You can paste the identifier from **List IDs**.
+
+If two people refresh a saved GitHub copy at once, the first update to reach the database wins. The other request returns HTTP 409 and the browser reloads the saved copy. If GitHub reports the issue as missing, FixerBoard hides the copy from guests and updates the card.

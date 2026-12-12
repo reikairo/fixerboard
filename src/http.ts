@@ -286,7 +286,9 @@ export function server(db: Database, config: Config) {
         const { url: canonical } = issueURL(d.url);
         const project = str(d.project);
         const requested = d.issue ? integer(d.issue) : null;
-        const lookup = `SELECT s.issue_id AS id, s.payload->>'state' AS state
+        // Compare the row versions on either side of the network request.
+        // Never hold a database lock while waiting for GitHub.
+        const lookup = `SELECT s.issue_id AS id, s.payload->>'state' AS state, s.xmin::text AS version
           FROM tracker_snapshots s JOIN tracker_issues i ON i.id=s.issue_id
           WHERE i.project=$1 AND s.url=$2 AND ($3::bigint IS NULL OR i.id=$3)
           ORDER BY i.id LIMIT 1`;
@@ -328,8 +330,10 @@ export function server(db: Database, config: Config) {
               [project],
             );
             check(locked, "Project not found", 404);
-            const [cached] = await q.rows(lookup, args);
+            const [cached] = await q.rows(lookup + " FOR UPDATE OF s", args);
             if (cached && reusable(cached.state)) return { id: cached.id };
+            check(cached?.id === existing?.id && cached?.version === existing?.version,
+              "This GitHub copy changed during refresh. Review the latest copy.", 409);
             const id = requested ?? cached?.id ?? (await createIssue(q, member, {
               project,
               title: snap.payload.title,

@@ -1834,10 +1834,14 @@ async function mutateIssue(issue, action, params = {}) {
   await saveIssueChange(issue, { action, ...params });
   await refreshIssue(id);
 }
-async function bulkFieldDialog() {
+function captureSelection() {
   const ids = [...selection];
   const list = activeList;
   const stillSelected = () => activeList === list && ids.length === selection.size && ids.every(id => selection.has(id));
+  return { ids, list, stillSelected };
+}
+async function bulkFieldDialog() {
+  const { ids, list, stillSelected } = captureSelection();
   const { selectionRevision } = await api("batch/preview", { ids });
   if (dialog.open || !stillSelected() || viewRequest) return;
   const fields = [["priority", "Project priority"], ["bug_type", "Bug type"], ["take", "Taken up by project"],
@@ -1991,13 +1995,20 @@ async function route(action) {
   }
   if (key === "refresh") {
     const s = current.snapshots.find((s) => s.id == arg);
-    await api("github", {
-      project: current.issue.project,
-      issue: current.issue.id,
-      url: s.url,
-      refresh: true,
-    });
-    if (current?.snapshots.includes(s)) await refreshIssue(current.issue.id);
+    try {
+      await api("github", {
+        project: issue.project,
+        issue: issue.id,
+        url: s.url,
+        refresh: true,
+      });
+    } catch (error) {
+      // A missing GitHub issue hides the saved copy. A conflict means another
+      // refresh already updated it. Show the current state alongside the error.
+      if (error.status === 404 || error.status === 409) await refreshIssue(issue.id);
+      throw error;
+    }
+    await refreshIssue(issue.id);
     return;
   }
   if (key === "snap") {
@@ -2102,7 +2113,9 @@ async function route(action) {
         }
       });
   if (key === "listIds") {
-    const {issues, missing, denied} = await api("issues/resolve", { references: [...selection] });
+    const { ids, stillSelected } = captureSelection();
+    const {issues, missing, denied} = await api("issues/resolve", { references: ids });
+    if (dialog.open || !stillSelected() || viewRequest) return;
     const unavailable = missing.length + denied.length;
     const form = modal("Selected issue IDs",
       area("identifiers", "Issue IDs", issues.map(i => i.identifier).join("\n")) +
