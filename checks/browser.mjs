@@ -376,6 +376,20 @@ try {
   }
   assert(gutters.get(1440) > gutters.get(1140) && gutters.get(1140) > gutters.get(1000), "List gutters shrink before the table overflows");
   assert(gutters.get(1000) <= 5 && gutters.get(390) <= 5);
+  // Measure adjacent widths so a layout jump between two fitting tables is caught.
+  for (const [start, end] of [[636, 645], [896, 905], [1180, 1240]]) {
+    let previous;
+    for (let width = start; width <= end; width++) {
+      await page.setViewportSize({ width, height: 940 });
+      const widths = await headings.locator("th").evaluateAll(cells =>
+        cells.map(cell => cell.getBoundingClientRect().width));
+      if (previous) {
+        widths.forEach((value, index) => assert(Math.abs(value - previous[index]) <= 1.5,
+          "Column " + index + " jumped from " + previous[index] + " to " + value + " at viewport " + width));
+      }
+      previous = widths;
+    }
+  }
   const headingOffsets = () => headings.evaluate(head => {
     const left = head.getBoundingClientRect().left;
     return [...head.querySelectorAll("th, [data-sort]")].map(el => el.getBoundingClientRect().left - left);

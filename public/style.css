@@ -17,6 +17,7 @@
   font-size: 15px;
 }
 :root:has(.list-controls) {
+  scrollbar-gutter: stable;
   /* Give the issue columns the available width before spending it on the gutters. */
   --page-gutter: clamp(4px, calc((100% - 72rem) / 2), min(4vw, 60px));
 }
@@ -677,48 +678,11 @@ th .column-sort:only-child {
   text-align: left;
 }
 @media (min-width: 900px) {
-  :root:has(.list-controls) {
-    scrollbar-gutter: stable;
-  }
   .table-wrap > table:not(.issue-table) {
     table-layout: fixed;
   }
   .table-wrap > table > tbody > tr > td {
     overflow-wrap: anywhere;
-  }
-}
-@container (min-width: 74rem) {
-  .issue-table { table-layout: fixed; }
-  /* The issue title takes the remaining space, including columns omitted for guests. */
-  th:has(> [data-sort="source"]) {
-    white-space: normal;
-  }
-  th:has(> [data-sort="source"]) button {
-    white-space: nowrap;
-  }
-  th:has(> #all) {
-    width: 3.25rem;
-  }
-  th:has(> [data-sort="component"]) {
-    width: 13%;
-  }
-  th:has(> [data-sort="severity"]) {
-    width: 6rem;
-  }
-  th:has(> [data-sort="priority"]) {
-    width: 6rem;
-  }
-  th:has(> [data-sort="bug_type"]) {
-    width: 10%;
-  }
-  th:has(> [data-sort="status"]) {
-    width: 7rem;
-  }
-  th:has(> [data-sort="assignee"]) {
-    width: 12%;
-  }
-  th:has(> [data-sort="version"]) {
-    width: 10%;
   }
 }
 @media (max-width: 640px) {
@@ -750,34 +714,48 @@ th .column-sort:only-child {
     overflow-wrap: break-word;
   }
 }
-@container (width < 74rem) {
-  .issue-table {
-    --column-padding: clamp(2px, calc(2vw - 10px), 6px);
-  }
-  .issue-table :is(th, td),
-  .issue-table .column-sort:only-child {
-    padding-inline: var(--column-padding);
-  }
-  .issue-table th:has(.column-sort:only-child) { padding: 0; }
-  .issue-table th { white-space: normal; }
-  .issue-table td { overflow-wrap: anywhere; }
-  .issue-table .badge:not(.open) { white-space: normal; }
-  .issue-table .inline-value { max-width: 100%; padding-inline: 0; }
-  .issue-table .inline-editor { width: 100%; contain: inline-size; }
-  /* Place the sort arrow below its label so an empty arrow takes no column width. */
-  .issue-table .column-sort,
-  .issue-table .column-sort:only-child {
-    position: relative;
-    padding-block: 4px .85rem;
-  }
-  .issue-table .column-sort span {
-    position: absolute;
-    inset-inline-start: var(--column-padding);
-    bottom: 0;
-    inline-size: auto;
-    line-height: 1;
-  }
+.issue-table {
+  --column-padding: clamp(2px, calc(2cqw - 10px), 12px);
 }
+.issue-table :is(th, td),
+.issue-table .column-sort:only-child {
+  padding-inline: var(--column-padding);
+}
+.issue-table th:has(.column-sort:only-child) { padding: 0; }
+.issue-table th { white-space: normal; }
+.issue-table td { overflow-wrap: anywhere; }
+.issue-table .badge:not(.open) { white-space: normal; }
+.issue-table .inline-value { max-width: 100%; padding-inline: 0; }
+.issue-table .inline-editor { width: 100%; contain: inline-size; }
+/* Place the sort arrow below its label so an empty arrow takes no column width. */
+.issue-table .column-sort,
+.issue-table .column-sort:only-child {
+  position: relative;
+  padding-block: 4px .85rem;
+}
+.issue-table .column-sort span {
+  position: absolute;
+  inset-inline-start: var(--column-padding);
+  bottom: 0;
+  inline-size: auto;
+  line-height: 1;
+}
+
+/* Column preferences follow the table, while each label still sets its intrinsic minimum. */
+.issue-table th:has(> #all) { width: 1%; }
+.issue-table th:has(> [data-sort="component"]) { width: 13%; }
+.issue-table th:has(> [data-sort="bug_type"]) { width: 10%; }
+.issue-table th:has(> [data-sort="severity"]),
+.issue-table th:has(> [data-sort="priority"]) { width: min(8cqw, 6rem); }
+.issue-table th:has(> [data-sort="status"]) { width: min(9cqw, 7rem); }
+.issue-table th:has(> [data-sort="assignee"]) { width: 12%; }
+.issue-table th:has(> [data-sort="version"]) { width: 10%; }
+.issue-table input[type="checkbox"] {
+  width: clamp(16px, calc(40px - 2.5cqw), 24px);
+  height: clamp(16px, calc(40px - 2.5cqw), 24px);
+  margin: 0;
+}
+.issue-table :is(th, td):first-child { padding-left: max(9px, var(--column-padding)); }
 .table-wrap .issue-preview > td:first-child {
   padding: 0;
   max-width: none;
