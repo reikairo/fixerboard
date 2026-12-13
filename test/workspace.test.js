@@ -663,6 +663,55 @@ test("bulk edits preserve other fields and apply maintainer permissions to every
   await assert.rejects(batch(db,maintainer,{action:"priority",priority:"5",ids:[a.id]}),{status:403});
 });
 
+test("bulk edits check the original selection and return committed revisions even off page", async () => {
+  const a = await create("First row"), b = await create("Last row");
+  const ids = [a.id, b.id];
+  const picked = async viewer => Object.fromEntries((await resolveSelection(db, viewer, ids.map(String)))
+    .issues.map(row => [row.id, row.revision]));
+  const revisions = await picked(owner);
+  await act(one, b.id, "setField", { field: "title", value: "Another edit" });
+  const edit = { action: "setField", field: "title", value: "Both", ids,
+    ...await previewBatch(db, owner, ids) };
+  for (const stale of [revisions, { [a.id]: revisions[a.id] }])
+    await assert.rejects(batch(db, owner, { ...edit, revisions: stale }), { status: 409 });
+  assert.equal((await detail(db, owner, a.id)).issue.title, "First row");
+  assert.equal((await detail(db, owner, b.id)).issue.title, "Another edit");
+  const saved = await batch(db, owner, { ...edit, revisions: await picked(owner) });
+  assert.deepEqual(saved.revisions, await picked(owner));
+  const [account] = await db.rows("INSERT INTO tracker_maintainers(project,name) VALUES($1,'Selection') RETURNING id", [project]);
+  const maintainer = { ...account, role: "maintainer", project, name: "Selection" };
+  const selected = await picked(maintainer);
+  assert.equal(selected[a.id], (await detail(db, maintainer, a.id)).issue.revision);
+  await act(one, a.id, "comment", { body: "Team note", visible: false });
+  const priority = { action: "priority", priority: "42", ids, revisions: selected };
+  const result = await batch(db, maintainer, priority);
+  assert.deepEqual(result.revisions, await picked(maintainer));
+  await assert.rejects(batch(db, maintainer, priority), { status: 409 });
+  await db.rows("DELETE FROM tracker_maintainers WHERE id=$1", [account.id]);
+});
+
+test("text and combined search match only current project links, notes and fixes visible to the viewer", async () => {
+  const { id } = await create("Linked card");
+  const url = "https://github.com/example/renderer/pull/9501";
+  const maintainer = { role: "maintainer", project, name: "Maintainer", id: 1 };
+  await act(owner, id, "link", { url, note: "RareMarker" });
+  await act(owner, id, "submit", { fix_revision: "8beac9e", note: "Check rendering" });
+  const find = async (viewer, q, mode = "text") => (await listIssues(db, viewer,
+    new URLSearchParams({ q, mode }), [id], async () => [1, ...Array(2559).fill(0)])).total;
+  for (const mode of ["text", "combined"]) {
+    for (const query of [url, "raremarker", "8BEAC9E"]) {
+      for (const viewer of [owner, one, maintainer]) assert.equal(await find(viewer, query, mode), 1);
+      assert.equal(await find(guest, query, mode), 0);
+      assert.equal(await find({ ...maintainer, project: "Elsewhere" }, query, mode), 0);
+    }
+  }
+  await act(owner, id, "unlink", { url });
+  assert.equal(await find(owner, "RareMarker"), 0);
+  assert.equal(await find(owner, url), 0);
+  await act(owner, id, "visibility", { visible: false });
+  assert.equal(await find(maintainer, "8beac9e"), 0);
+});
+
 test("a bulk preview binds all selected IDs and revisions, independent of order", async () => {
   const a = await create("First selected"), b = await create("Last selected");
   const ids = [a.id, b.id];

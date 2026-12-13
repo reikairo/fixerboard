@@ -89,9 +89,9 @@ Select issue checkboxes across pages and filters. Removing an issue from **Show 
 
 **Set field…** applies one value to up to 1,000 selected issues in one transaction. Maintainers can set the bug type and project priority, mark issues as taken up, request information, or attach a GitHub issue or PR. Team members can also edit issue details and iterations. Owners can assign issues, choose reviewers and change guest visibility. Each issue follows its usual access and workflow checks.
 
-Opening **Set field…** records the revisions of all selected issues across pages. If any revision changes before you apply the edit, the whole operation stops and the draft stays in the dialog. Review the latest issues before reopening the form. For maintainers, a private team comment leaves both single and bulk edits valid.
+Each checkbox records the revision shown in that row. **Select by IDs…** records revisions when the IDs are resolved. **Set field…** checks the whole selection across pages, including changes made before you opened the dialog. On a conflict the draft stays open and nothing is saved. Review the latest version of the indicated issue and select it again. A successful save updates the recorded revisions. Private team comments leave maintainer edits valid.
 
-API clients can use the same check by posting `{"ids":[42,51]}` to `/api/batch/preview` and including the returned `selectionRevision` with the same IDs in a bulk field request to `/api/batch`. A changed selection or revision returns HTTP 409. Classification requests use the individual revisions described below.
+API clients can post `{"ids":[42,51]}` to `/api/batch/preview` and include the returned `selectionRevision` with the same IDs in a bulk field request to `/api/batch`. To protect earlier selections, include a `revisions` object keyed by issue ID with the revision each selected row had when read. The response then includes updated revisions in the same format. A changed selection or revision returns HTTP 409. Classification requests use the individual revisions described below.
 
 **Bug type** is an optional label of up to 120 characters. Enter a new type or pick an existing one from the suggestions. The issue list and issue details show the type. Use the column heading to sort or **More filters and sorting** to filter by type. Clearing the field removes the classification.
 
@@ -122,7 +122,7 @@ python3 agent/semantic.py index
 python3 agent/semantic.py search 'Example Engine' 'A multiline field changes after saving the document'
 ```
 
-**Text** uses the existing word and substring search. **Semantic** returns up to 50 closest indexed issues within the active filters. **Combined** merges those candidates with all text matches using reciprocal rank fusion. Results initially follow relevance unless a column sort is selected.
+**Text** uses word and substring search. Team members and project maintainers can also search current GitHub links, link notes and submitted fix revisions in their projects. **Semantic** returns up to 50 closest indexed issues within the active filters. **Combined** merges those candidates with all text matches using reciprocal rank fusion. Results initially follow relevance unless a column sort is selected.
 
 For an installation without the server-side indexer, run the incremental indexer after a bulk import. The search command also indexes pending changes before comparing candidates. For initial offline database administration add `--offline` before the subcommand. Match results are candidates for comparison. Creating, closing and linking issues remain explicit actions.
 

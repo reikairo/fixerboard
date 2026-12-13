@@ -202,10 +202,28 @@ async function checkSelectionEdits(owner, origin) {
   assert.equal((await issue(offPage)).description, "Concurrent edit");
   await page.keyboard.press("Escape");
 
+  // Reopening the dialog must not silently accept an edit we never saw.
+  await page.reload();
+  await bulk("description");
+  await dialog.locator("textarea").fill("Try again");
+  await apply.click();
+  await expect(dialog.getByRole("alert")).toContainText("#" + offPage);
+  assert.equal((await issue(offPage)).description, "Concurrent edit");
+  await page.keyboard.press("Escape");
+  await page.locator('[data-page="Next"]').first().click();
+  await pick(51).uncheck();
+  await pick(51).check();
+  await page.locator('[data-page="First"]').first().click();
+  await expect(pick(1)).toBeChecked();
   await bulk("iteration");
   await dialog.locator("[name=newName]").fill("Sprint 7");
+  await page.route(origin + "/api/iterations", route =>
+    route.fulfill({ status: 503, json: { error: "Unavailable" } }), { times: 1 });
   await apply.click();
   await expect(dialog).toHaveCount(0);
+  await expect(page.locator("#error")).toContainText("Saved.");
+  assert.ok((await issue(a)).iteration_id);
+  await page.reload();
   await expect(page.locator("#filters [name=iteration] option")).toContainText(["Workbench · Sprint 7"]);
   await page.locator('a[href="/issues/' + a + '"]').click();
   const priority = page.locator('.detail [data-inline="project_priority"]');
@@ -238,8 +256,12 @@ async function checkSelectionEdits(owner, origin) {
   await expect(page.locator(".finding")).toHaveCount(2);
   await page.getByRole("link", { name: "My issues", exact: true }).click();
   await page.waitForURL(/view=mine/);
+  await expect(page.locator("#filters [name=assignee]")).toBeDisabled();
+  await expect(page.locator("#filters [name=free]")).toBeDisabled();
   await page.locator("#show-selected").click();
   await page.waitForURL(/view=selected/);
+  await expect(page.locator("#filters [name=assignee]")).toBeEnabled();
+  await expect(page.locator("#filters [name=free]")).toBeEnabled();
   await page.goBack();
   await expect(page.getByRole("heading", { name: "My issues" })).toBeVisible();
   await page.goBack();
@@ -310,6 +332,113 @@ async function checkMaintainerTabs(context, origin, id) {
   assert.equal(saved.submission, 1);
   await first.close();
   await second.close();
+}
+
+async function checkDelayedSaves(owner, origin, db) {
+  const page = await owner.newPage();
+  const action = key => page.locator('[data-action="' + key + '"]').first().click();
+  const dialog = page.getByRole("dialog");
+  const submit = () => dialog.locator("button.primary").click();
+  const escape = () => page.keyboard.press("Escape");
+  // Hold the response after the write commits, then open another editor.
+  async function delayed(path, next) {
+    const url = origin + "/api/" + path;
+    const ready = Promise.withResolvers(), release = Promise.withResolvers();
+    await page.route(url, async route => {
+      const response = await route.fetch();
+      ready.resolve();
+      await release.promise;
+      await route.fulfill({ response });
+    }, { times: 1 });
+    let finished;
+    try {
+      await submit();
+      await ready.promise;
+      await escape();
+      await next();
+      finished = page.waitForResponse(url);
+    } finally {
+      release.resolve();
+    }
+    await (await finished).finished();
+  }
+  await page.goto(origin + "/access");
+  await action("invite");
+  await dialog.locator("[name=name]").fill("Sample reviewer");
+  await page.route(origin + "/api/devices", route =>
+    route.fulfill({ status: 503, json: { error: "Unavailable" } }), { times: 1 });
+  await submit();
+  await expect(page.locator("#error")).toContainText("Link created");
+  await expect(dialog.locator("[name=url]")).toHaveValue(/\/invite#.+/);
+  await escape();
+  await action("share");
+  await dialog.locator("[name=label]").fill("Reader");
+  await delayed("shares", async () => {
+    await action("invite");
+    await dialog.locator("[name=name]").fill("Unfinished invitation");
+  });
+  await expect(page.locator(".link-row").filter({ hasText: "Reader" })).toBeVisible();
+  await expect(dialog.locator("[name=name]")).toHaveValue("Unfinished invitation");
+  await escape();
+  await expect(dialog.locator("[name=url]")).toHaveValue(/\/share#.+/);
+  await escape();
+
+  await page.goto(origin + "/?view=team");
+  await action("iteration");
+  await dialog.locator("[name=name]").fill("Delayed iteration");
+  await delayed("iterations", async () => {
+    await action("iteration");
+    await dialog.locator("[name=name]").fill("Next draft");
+  });
+  await expect(page.getByRole("link", { name: "Delayed iteration" })).toBeVisible();
+  await expect(dialog.locator("[name=name]")).toHaveValue("Next draft");
+  await escape();
+
+  await db.rows("INSERT INTO tracker_issues(project,source_id,title,description) VALUES " +
+    "('Workbench','DELAY-1','Delay test one','One'),('Workbench','DELAY-2','Delay test two','Two')");
+  await page.goto(origin + "/?project=Workbench&q=Delay+test&sort=source");
+  await page.locator("#all").check();
+  async function version(value) {
+    await action("bulkField");
+    await dialog.locator("[name=field]").selectOption("version");
+    await dialog.locator("[name=value]").fill(value);
+  }
+  const cell = page.locator('[data-inline=version] button').first();
+  await version("v17");
+  await delayed("batch", () => cell.click());
+  await expect(page.locator(".inline-control")).toBeFocused();
+  await escape();
+  await expect(cell).toHaveText("v17");
+  await version("v18");
+  const search = page.locator("#filters [name=q]");
+  // Hold only the first read. A fresh read of the same query is expected
+  // when the batch commits while the first response is in flight.
+  await page.evaluate(() => {
+    const original = window.fetch;
+    const ready = Promise.withResolvers(), release = Promise.withResolvers();
+    window.searchReady = ready.promise;
+    window.releaseSearch = release.resolve;
+    window.fetch = async (url, options) => {
+      if (!url.startsWith("/api/issues?")) return original(url, options);
+      window.fetch = original;
+      const response = await original(url, options);
+      ready.resolve();
+      await release.promise;
+      return response;
+    };
+  });
+  try {
+    await delayed("batch", async () => {
+      await search.fill("Delay test two");
+      await search.press("Enter");
+      await page.evaluate(() => window.searchReady);
+    });
+  } finally {
+    await page.evaluate(() => window.releaseSearch());
+  }
+  await expect(page.locator(".finding > a")).toHaveText(["Delay test two"]);
+  await expect(cell).toHaveText("v18");
+  await page.close();
 }
 
 async function checkDraftAndImport(owner, origin, db) {
@@ -1918,6 +2047,7 @@ try {
   await manager.close();
   await checkSelectionEdits(owner, origin);
   await checkDraftAndImport(owner, origin, db);
+  await checkDelayedSaves(owner, origin, db);
   await page.getByRole("link", { name: "My issues" }).click();
   await expect(
     page.getByRole("link", { name: "Search skips the last result" }),

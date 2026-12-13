@@ -50,11 +50,11 @@ let me,
   iterations = [],
   current,
   filter,
-  selection = new Set();
+  selection = new Map();
 let activeList, viewRequest;
 const inlineWrites = new Set();
 const issueWrites = new WeakMap();
-let inlineVersion = 0;
+let listVersion = 0;
 let displayedUrl = location.href, displayedState = history.state;
 const authorized = () => me && (me.role === "owner" || me.role === "agent");
 const collaborator = () => me && me.role !== "guest";
@@ -401,7 +401,8 @@ async function load() {
     }
     throw e;
   }
-  selection = new Set(saved(selections(), []));
+  // Older tabs stored only IDs. Require review before writing unseen rows.
+  selection = new Map(saved(selections(), []).map(entry => Array.isArray(entry) ? entry : [entry, null]));
   if (location.pathname === "/statistics") return me.role === "owner" ? statisticsPage() : location.replace("/");
   nav();
   projects = await api("projects");
@@ -509,11 +510,11 @@ async function finishInlineWrites() {
 async function fetchList(query, signal) {
   while (true) {
     await finishInlineWrites();
-    const version = inlineVersion;
+    const version = listVersion;
     const page = query.get("view") === "selected"
-      ? await api("issues/selected?" + query, { ids: [...selection] }, signal)
+      ? await api("issues/selected?" + query, { ids: [...selection.keys()] }, signal)
       : await api("issues?" + query, undefined, signal);
-    if (version !== inlineVersion || inlineWrites.size) continue;
+    if (version !== listVersion || inlineWrites.size) continue;
     const last = Math.max(1, Math.ceil(page.total / 50));
     if (page.page <= last) return page;
     query.set("page", String(last));
@@ -532,12 +533,17 @@ async function prepareList(target, state, signal) {
     params = new URLSearchParams(previous.query);
   }
   const iteration = /^\/iterations\/(\d+)$/.exec(target.pathname)?.[1];
-  const mine = params.get("view") === "mine";
   const key = me.role === "maintainer" ? "fb-list-maintainer-" + me.id : "fb-list-" + (me.name || me.project);
   const settings = localStorage.getItem(key);
   if (!leavingSelection && state?.issueQuery == null && !params.size && !iteration && settings)
     for (const [k, v] of new URLSearchParams(settings)) params.set(k, v);
-  if (mine) params.set("assignee", me.name);
+  if (params.get("view") === "mine") {
+    params.set("assignee", me.name);
+    if (params.has("free")) {
+      params.delete("free");
+      target.search = params.toString();
+    }
+  }
   if (iteration) params.set("iteration", iteration);
   const catalog = await api("components?group=project", undefined, signal);
   const components = componentsFor(catalog, params.get("project"));
@@ -677,6 +683,17 @@ function list({ params, key, result, catalog, components }) {
     "</div>" +
     pagination("below");
   const pageForm = document.querySelector("#filters");
+  function syncAssignmentControls() {
+    if (!pageForm.elements.assignee) return;
+    const mine = params.get("view") === "mine";
+    pageForm.elements.assignee.disabled = mine;
+    pageForm.elements.free.disabled = mine;
+    if (mine) {
+      pageForm.elements.assignee.value = me.name;
+      pageForm.elements.free.checked = false;
+    }
+  }
+  syncAssignmentControls();
   const projectPicker = pageForm.elements.project;
   const componentPicker = pageForm.elements.component;
   suggestBugTypes(pageForm.elements.bug_type, () => projectPicker.value);
@@ -709,6 +726,7 @@ function list({ params, key, result, catalog, components }) {
       if (pageForm.elements[name]) pageForm.elements[name].value = params.get(name) || "";
     }
     if (pageForm.elements.free) pageForm.elements.free.checked = params.get("free") === "1";
+    syncAssignmentControls();
     updateSortInputs();
   }
   function updateSortInputs() {
@@ -844,6 +862,11 @@ function list({ params, key, result, catalog, components }) {
     navigateList(query, { control });
   }
   let listDirty = false;
+  function refreshWhenIdle() {
+    if (!listDirty || pending || viewRequest || lifetime.signal.aborted ||
+        app.querySelector("[data-inline] .inline-control")) return;
+    return navigateList(new URLSearchParams(params), { fromHistory: true, editRefresh: true });
+  }
   async function navigateList(query, { path = location.pathname, control, fromHistory = false, reset = false, editRefresh = false, sorting = false } = {}) {
     const leavingSelection = shouldLeaveSelection(query);
     // Removing the last check returns to the previous list. Restore its
@@ -955,6 +978,7 @@ function list({ params, key, result, catalog, components }) {
         }
         hideLoading();
         table.removeAttribute("aria-busy");
+        if (!editRefresh) void refreshWhenIdle();
       }
     }
   }
@@ -987,8 +1011,7 @@ function list({ params, key, result, catalog, components }) {
         (field === "severity" && !params.get("sort")) ||
         sortOrder(params).some(key => [sortKey, "updated"].includes(key.replace(/^-/, "")));
       if (field && affectsRows) listDirty = true;
-      if (listDirty && !pending && !viewRequest && !app.querySelector("[data-inline] .inline-control"))
-        this.refreshRows();
+      void refreshWhenIdle();
     },
     selectionChanged() {
       const query = pending?.query ?? params;
@@ -1002,7 +1025,11 @@ function list({ params, key, result, catalog, components }) {
       return navigateList(new URLSearchParams({ view: "selected" }), { path: "/" });
     },
     cancel: () => pending?.controller.abort(),
-    refreshRows: () => navigateList(new URLSearchParams(params), { fromHistory: true, editRefresh: true }),
+    batchSaved() {
+      listDirty = true;
+      return refreshWhenIdle();
+    },
+    refreshWhenIdle,
     restore: () => navigateList(new URLSearchParams(history.state?.issueQuery ?? location.search), { fromHistory: true }),
     dispose() {
       lifetime.abort();
@@ -1015,10 +1042,10 @@ function list({ params, key, result, catalog, components }) {
   const all = app.querySelector("#all");
   if (all)
     all.onchange = () => {
-      for (const c of app.querySelectorAll("input[data-id]")) {
-        c.checked = all.checked;
-        if (c.checked) selection.add(c.dataset.id);
-        else selection.delete(c.dataset.id);
+      for (const c of app.querySelectorAll("input[data-id]")) c.checked = all.checked;
+      for (const row of result.rows) {
+        if (all.checked) selection.set(String(row.id), row.revision);
+        else selection.delete(String(row.id));
       }
       saveListSelection();
     };
@@ -1144,7 +1171,14 @@ function saveIssueChange(r, data) {
   const prior = issueWrites.get(r) || Promise.resolve();
   const request = prior.catch(() => {}).then(async () => {
     const saved = await api("issues/" + r.id, { ...data, revision: r.revision, returnRevision: true });
-    if (saved.revision != null) r.revision = saved.revision;
+    if (saved.revision != null) {
+      const id = String(r.id);
+      if (selection.has(id) && selection.get(id) === r.revision) {
+        selection.set(id, saved.revision);
+        remember(selections(), [...selection]);
+      }
+      r.revision = saved.revision;
+    }
     return saved;
   });
   issueWrites.set(r, request);
@@ -1223,7 +1257,7 @@ function editField(cell, button, r, key) {
     inlineWrites.add(request);
     try {
       const saved = await request;
-      inlineVersion++;
+      listVersion++;
       if (key === "project_priority") r[key] = saved.project_priority;
       else if (key === "guest_visible") r[key] = value === "true";
       else r[key] = value;
@@ -1271,7 +1305,7 @@ function bindIssueRows(rows, signal) {
   app.querySelectorAll("input[data-id]").forEach(
     (c) =>
       (c.onchange = () => {
-        if (c.checked) selection.add(c.dataset.id);
+        if (c.checked) selection.set(c.dataset.id, issues.get(c.dataset.id).revision);
         else selection.delete(c.dataset.id);
         saveListSelection();
       }),
@@ -1540,7 +1574,10 @@ async function visit(target, fromHistory = false, sourceForm = null) {
     if (!current && !activeList) throw error;
     notice(error);
   } finally {
-    if (viewRequest === request) viewRequest = null;
+    if (viewRequest === request) {
+      viewRequest = null;
+      void activeList?.refreshWhenIdle();
+    }
     hideLoading();
   }
 }
@@ -1813,8 +1850,27 @@ async function team() {
       .join("") +
     "</div>";
 }
+// Keep returned links only in this page's memory. A dismissed request can
+// finish while another form is open. Let the new form finish first.
+const pendingLinks = [];
+function showAccessLink() {
+  if (dialog.open || !pendingLinks.length) return;
+  const { title, recipient, url } = pendingLinks.shift();
+  dialog.innerHTML = "<h2>" + esc(title) + "</h2><p>" + esc(recipient) +
+    "</p><p>Copy this link now.</p>" + field("url", "URL", url, "readonly") +
+    "<p>" + btn("Done", "dismiss") + "</p>";
+  dialog.showModal();
+  dialog.querySelector("input").select();
+}
+dialog.addEventListener("close", () => {
+  if (!dialog.open && dialog.querySelector('[name="url"][readonly]')) dialog.replaceChildren();
+  showAccessLink();
+});
+let accessRequest = 0;
 async function access() {
+  const request = ++accessRequest;
   const [shares, devices, maintainers] = await Promise.all([api("shares"), api("devices"), api("maintainers")]);
+  if (request !== accessRequest) return;
   nav("access");
   app.innerHTML =
     '<h2>Project maintainers</h2><section class="card">'+btn("Invite maintainer","invite",true)+
@@ -1876,13 +1932,14 @@ async function mutateIssue(issue, action, params = {}) {
   }
 }
 function captureSelection() {
-  const ids = [...selection];
+  const ids = [...selection.keys()];
   const list = activeList;
   const stillSelected = () => activeList === list && ids.length === selection.size && ids.every(id => selection.has(id));
-  return { ids, list, stillSelected };
+  return { ids, stillSelected };
 }
 async function bulkFieldDialog() {
-  const { ids, list, stillSelected } = captureSelection();
+  const { ids, stillSelected } = captureSelection();
+  const revisions = Object.fromEntries(selection);
   const { selectionRevision } = await api("batch/preview", { ids });
   if (dialog.open || !stillSelected() || viewRequest) return;
   const fields = [["priority", "Project priority"], ["bug_type", "Bug type"], ["take", "Taken up by project"],
@@ -1906,13 +1963,25 @@ async function bulkFieldDialog() {
         default: data = {action: "setField", field: key, value};
       }
       if (!stillSelected()) throw new Error("The selection changed. Review it and reopen Set field.");
-      await api("batch", { ids, selectionRevision, ...data });
+      const saved = await api("batch", { ids, revisions, selectionRevision, ...data });
+      // Never turn an unsuccessful readback into a retry of a committed batch.
+      listVersion++;
+      for (const id of ids) {
+        if (selection.has(id) && selection.get(id) === revisions[id])
+          selection.set(id, saved.revisions?.[id] ?? null);
+      }
+      remember(selections(), [...selection]);
+      const refresh = activeList?.batchSaved();
       if (newName) {
-        iterations = await api("iterations");
-        activeList?.refreshIterations();
+        try {
+          iterations = await api("iterations");
+          activeList?.refreshIterations();
+        } catch (error) {
+          notice(new Error("Saved. Reload to refresh the iteration list. " + error.message));
+        }
       }
       if (key === "component") await activeList?.refreshComponents();
-      if (activeList === list) await list.refreshRows();
+      await refresh;
     });
   const render = () => {
     const key = form.elements.field.value;
@@ -2141,7 +2210,10 @@ async function route(action) {
         if (ambiguous.length) problems.push("Ambiguous IDs (use numeric IDs): " + ambiguous.join(", "));
         if (!issues.length) throw new Error([...problems, "Your selection was preserved."].join(". "));
         if (mode === "replace") selection.clear();
-        for (const issue of issues) selection.add(String(issue.id));
+        for (const issue of issues) {
+          const id = String(issue.id);
+          if (!selection.has(id)) selection.set(id, issue.revision);
+        }
         remember(selections(), [...selection]);
         for (const row of app.querySelectorAll("input[data-id]")) row.checked = selection.has(row.dataset.id);
         updateListSelection();
@@ -2178,9 +2250,13 @@ async function route(action) {
       select("project", "Project", projectOptions()) +
         field("name", "Name", "", "required"),
       "Create",
-      async (d) => {
+      async (d, form) => {
         const i = await api("iterations", d);
-        location.assign("/iterations/" + i.id);
+        if (dialog.open && form.isConnected) location.assign("/iterations/" + i.id);
+        else if (!iterations.some(item => item.id === i.id)) {
+          iterations.push(i);
+          void team().catch(notice);
+        }
       },
     );
   if (key === "share" || key === "invite")
@@ -2189,18 +2265,15 @@ async function route(action) {
       select("project", "Project", projectOptions()) +
         field(key === "invite" ? "name" : "label", "Recipient", "", "required"),
       "Create",
-      async (d) => {
+      async (d, form) => {
         const s = await api(key === "invite" ? "maintainers" : "shares", d);
-        dialog.close();
-        await access();
-        dialog.innerHTML =
-          (key === "invite" ? "<h2>One-time invitation</h2>" : "<h2>Guest link</h2>") + "<p>Copy this link now.</p>" +
-          field("url", "URL", s.url, "readonly") +
-          "<p>" +
-          btn("Done", "dismiss") +
-          "</p>";
-        dialog.showModal();
-        dialog.querySelector("input").select();
+        pendingLinks.push({
+          title: key === "invite" ? "One-time invitation" : "Guest link",
+          recipient: d.project + " · " + (d.name || d.label), url: s.url,
+        });
+        if (dialog.open && form.isConnected) dialog.close();
+        showAccessLink();
+        void access().catch(error => notice(new Error("Link created. Reload to refresh access. " + error.message)));
       },
     );
   if (key === "project" || key === "projectPrefix") {

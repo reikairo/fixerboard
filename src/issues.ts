@@ -60,14 +60,19 @@ export async function resolveSelection(q: Query, viewer: Viewer, input: unknown)
     return /^\d+$/.test(key) ? "#" + key : key;
   }))];
   const scope = projectScoped(viewer);
+  // Resolve off-page IDs with the same revision a row would show this viewer.
+  const revision = viewer.role === "maintainer"
+    ? "(SELECT " + projectRevision + " FROM tracker_issues WHERE id=catalog.id)"
+    : viewer.role === "guest" ? "NULL" : "revision";
   const rows = await q.rows(
     `WITH access AS (
-       SELECT id, source_id, ${scope ? "(project=$2 AND guest_visible)" : "TRUE"} AS allowed
+       SELECT id, source_id, revision, ${scope ? "(project=$2 AND guest_visible)" : "TRUE"} AS allowed
        FROM tracker_issues
      ), catalog AS (
        SELECT *, count(*) FILTER (WHERE allowed) OVER (PARTITION BY source_id) AS copies FROM access
      ), requested AS (SELECT jsonb_array_elements_text($1::text::jsonb) AS key)
      SELECT requested.key, CASE WHEN allowed THEN id END AS id,
+            CASE WHEN allowed THEN ${revision} END AS revision,
             CASE WHEN allowed THEN CASE WHEN copies=1 THEN source_id ELSE '#' || id END END AS identifier
      FROM catalog CROSS JOIN LATERAL (VALUES (source_id), ('#' || id)) AS refs(key)
      JOIN requested ON requested.key=refs.key`,
@@ -84,7 +89,8 @@ export async function resolveSelection(q: Query, viewer: Viewer, input: unknown)
   for (const key of keys) {
     const row = visible.get(key);
     if (row === null) ambiguous.push(key);
-    else if (row) issues.set(row.id, { id: row.id, identifier: row.identifier });
+    else if (row) issues.set(row.id, { id: row.id, identifier: row.identifier,
+      ...(viewer.role === "guest" ? {} : { revision: row.revision }) });
     else if (restricted.has(key)) denied.push(key);
     else missing.push(key);
   }
@@ -125,7 +131,7 @@ export async function listIssues(q: Query, v: Viewer, input: URLSearchParams, id
   if (state === "withdrawn") where.push("withdrawn");
   else if (state) where.push("NOT withdrawn", "status=" + bind(str(state)));
   else if (mine) where.push("NOT withdrawn", "status IN ('active','deferred')");
-  if (input.get("free") === "1" && !projectScoped(v))
+  if (!mine && input.get("free") === "1" && !projectScoped(v))
     where.push("assignee IS NULL", "status='open'", "NOT withdrawn");
   if (input.has("severity") && input.get("severity") !== "")
     where.push("severity=" + bind(integer(input.get("severity"), 3, 0)));
@@ -136,8 +142,13 @@ export async function listIssues(q: Query, v: Viewer, input: URLSearchParams, id
   let lexical = "", ref = "";
   if (term && mode !== "semantic") {
     ref = bind(str(term, 500));
+    // Only collaborators see current links and fix revisions on the card.
+    const projectMatch = v.role === "guest" ? "" : `
+      (resolution <> 'duplicate' AND strpos(lower(fix_revision),lower(${ref}))>0)
+      OR EXISTS (SELECT 1 FROM tracker_issue_links l WHERE l.issue_id=tracker_issues.id
+        AND (strpos(lower(l.url),lower(${ref}))>0 OR strpos(lower(l.note),lower(${ref}))>0)) OR `;
     lexical =
-      "(strpos(lower(source_id||' '||component||' '||title||' '||description),lower(" +
+      "(" + projectMatch + "strpos(lower(source_id||' '||component||' '||title||' '||description),lower(" +
         ref +
         "))>0 OR to_tsvector('simple',title||' '||description) @@ plainto_tsquery('simple'," +
         ref +
@@ -550,8 +561,8 @@ function batchIds(input: unknown) {
 }
 
 // Cover the entire selection, including pages the browser isn't displaying.
-// Keep individual internal revision numbers out of the maintainer response.
-async function selectionRevision(q: Query, member: Member | Maintainer, ids: number[], lock: boolean) {
+// Maintainers always get the project-visible digest, never the internal counter.
+async function selectionRows(q: Query, member: Member | Maintainer, ids: number[], lock: boolean) {
   const scoped = member.role === "maintainer";
   const source = " FROM tracker_issues WHERE id IN (SELECT value::bigint FROM jsonb_array_elements_text($1::text::jsonb))" +
     (scoped ? " AND guest_visible AND project=$2" : "") + " ORDER BY id";
@@ -564,11 +575,15 @@ async function selectionRevision(q: Query, member: Member | Maintainer, ids: num
   const rows = await q.rows("SELECT id," + (scoped ? projectRevision + " AS revision" : "revision") +
     source + (lock && !scoped ? " FOR UPDATE" : ""), args);
   check(rows.length === ids.length, unavailable, 404);
+  return rows;
+}
+
+function selectionRevision(rows: Row[]) {
   return hash(JSON.stringify(rows.map(row => [String(row.id), row.revision])));
 }
 
 export async function previewBatch(q: Query, member: Member | Maintainer, input: unknown) {
-  return { selectionRevision: await selectionRevision(q, member, batchIds(input), false) };
+  return { selectionRevision: selectionRevision(await selectionRows(q, member, batchIds(input), false)) };
 }
 
 export async function batch(db: Database, m: Member | Maintainer, d: Row) {
@@ -585,10 +600,18 @@ export async function batch(db: Database, m: Member | Maintainer, d: Row) {
       const accounts = await q.rows("SELECT id FROM tracker_maintainers WHERE id=$1 AND project=$2 FOR SHARE", [m.id, m.project]);
       check(accounts.length, "Maintainer access has been revoked", 403);
     }
-    if (d.selectionRevision !== undefined) {
-      const revision = await selectionRevision(q, m, ids, true);
-      check(revision === d.selectionRevision,
-        "The selection or its issues changed. Nothing was saved. Review the issues and reopen Set field.", 409);
+    if (d.selectionRevision !== undefined || d.revisions !== undefined) {
+      const rows = await selectionRows(q, m, ids, true);
+      if (d.revisions !== undefined) {
+        check(d.revisions && typeof d.revisions === "object" && !Array.isArray(d.revisions),
+          "Expected revisions by issue ID");
+        const stale = rows.find(row => d.revisions[row.id] !== row.revision);
+        if (stale) throw new RequestError(409, "Issue #" + stale.id +
+          " changed or needs review. Nothing was saved. Reload the list and reselect the issue.");
+      }
+      if (d.selectionRevision !== undefined)
+        check(selectionRevision(rows) === d.selectionRevision,
+          "The selection or its issues changed. Nothing was saved. Review the issues and reopen Set field.", 409);
     }
     let update = d;
     if (d.action === "iteration" && d.newName) {
@@ -604,6 +627,10 @@ export async function batch(db: Database, m: Member | Maintainer, d: Row) {
       // A no-op returns ok without adding a history event or advancing the revision.
       if (!result.ok) updated++;
     }
-    return { updated, unchanged: ids.length - updated };
+    const counts = { updated, unchanged: ids.length - updated };
+    if (d.revisions === undefined) return counts;
+    // Return our own writes while locks are held, including issues on other pages.
+    const rows = await selectionRows(q, m, ids, false);
+    return { ...counts, revisions: Object.fromEntries(rows.map(row => [row.id, row.revision])) };
   });
 }
