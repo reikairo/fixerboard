@@ -342,6 +342,40 @@ async function checkDraftAndImport(owner, origin, db) {
   await expect(page.locator(".history summary")).toHaveText(["Title edited · previous version"]);
   assert.equal((await detail()).issue.description, raw);
 
+  // The inline save refreshes the issue while Edit is waiting for components.
+  const componentGate = Promise.withResolvers();
+  await page.route(origin + "/api/components", async route => {
+    await componentGate.promise;
+    await route.continue();
+  }, { times: 1 });
+  const version = page.locator('[data-inline="version"]');
+  await version.locator("button").click();
+  await version.locator("input").fill("v8");
+  const loadingComponents = page.waitForRequest(origin + "/api/components");
+  try {
+    await page.locator('[data-action="edit"]').click();
+    await loadingComponents;
+    await expect(page.locator(".history summary").filter({ hasText: "Version edited" })).toBeVisible();
+  } finally {
+    componentGate.resolve();
+  }
+  await expect(dialog.locator("[name=version]")).toHaveValue("v8");
+  await dialog.locator("[name=version]").fill("v9");
+  await dialog.locator("button.primary").click();
+  await expect(version.locator("button")).toHaveText("v9");
+
+  // A failed read after a committed comment must not invite another POST.
+  await page.route(endpoint, route => route.request().method() === "GET"
+    ? route.fulfill({ status: 503, json: { error: "Read unavailable" } })
+    : route.continue());
+  await page.locator('[data-action="comment"]').click();
+  await dialog.locator("[name=body]").fill("Recorded once");
+  await dialog.locator("button.primary").click();
+  await expect(page.locator("#error")).toContainText("Saved.");
+  await expect(dialog).toHaveCount(0);
+  assert.equal((await detail()).history.filter(e => e.body === "Recorded once").length, 1);
+  await page.unroute(endpoint);
+
   const release = Promise.withResolvers();
   const refresh = page.waitForResponse(response => response.url() === endpoint && response.request().method() === "GET");
   const waiting = page.waitForRequest(request => request.url() === endpoint && request.method() === "GET");
@@ -388,6 +422,38 @@ async function checkDraftAndImport(owner, origin, db) {
     assert.equal(issue.version, "v4");
     assert.equal(issue.title, row.title);
   }
+
+  // Escape dismisses the creating form while the response is still in flight.
+  await page.goto(origin + "/?project=Workbench&q=WORK2-47");
+  const createEndpoint = origin + "/api/issues";
+  const creation = Promise.withResolvers();
+  await page.route(createEndpoint, async route => {
+    await creation.promise;
+    await route.fulfill({ status: 201, json: { id: rows[0].id } });
+  }, { times: 1 });
+  await page.locator('[data-action="new"]').click();
+  await dialog.locator("[name=title]").fill("Later issue");
+  await dialog.locator("[name=description]").fill("Later description");
+  const creatingForm = await dialog.locator("form").elementHandle();
+  const creating = page.waitForRequest(createEndpoint);
+  const response = page.waitForResponse(createEndpoint);
+  try {
+    await dialog.locator("button.primary").click();
+    await creating;
+    await page.keyboard.press("Escape");
+    await page.locator('.finding > a[href="/issues/' + original.id + '"]').click();
+    await page.locator('[data-action="comment"]').click();
+    await dialog.locator("[name=body]").fill("Original issue only");
+  } finally {
+    creation.resolve();
+  }
+  await (await response).finished();
+  await page.waitForFunction(form => !form.hasAttribute("aria-busy"), creatingForm);
+  await creatingForm.dispose();
+  await dialog.locator("button.primary").click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page).toHaveURL(origin + "/issues/" + original.id);
+  assert.equal((await detail()).history.at(-1).body, "Original issue only");
   await page.close();
 
   const originalFetch = globalThis.fetch;
@@ -1101,8 +1167,10 @@ try {
   await page.getByRole("link", { name: "Pager fixture 3", exact: true }).click();
   await page.getByRole("link", { name: "Back to issues" }).click();
   await expect(page.locator("tbody tr")).toHaveCount(10);
+  await page.locator("#filters [name=q]").fill("unapplied selection filter");
   await issueCheckbox(51).uncheck();
   await expect(page.locator("tbody tr")).toHaveCount(9);
+  await expect(page.locator("#filters [name=q]")).toHaveValue("unapplied selection filter");
   await bulk.getByRole("button", { name: "Back to list" }).click();
   await verifyPage(2);
   assert.equal(page.url(), beforeSelection);
@@ -1119,8 +1187,10 @@ try {
   await issueCheckbox(51).check();
   await bulk.getByRole("button", { name: "Show selected" }).click();
   await expect(page.locator("tbody tr")).toHaveCount(1);
+  await page.locator("#filters [name=q]").fill("draft before final removal");
   await issueCheckbox(51).uncheck();
   await verifyPage(2);
+  await expect(page.locator("#filters [name=q]")).toHaveValue("draft before final removal");
   assert.equal(page.url(), beforeSelection);
   assert.equal(await page.evaluate(() => performance.timeOrigin), selectionDocument);
   await page.goto(selectionUrl);

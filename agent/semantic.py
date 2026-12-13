@@ -113,16 +113,22 @@ def main():
     search.add_argument("query")
     args = parser.parse_args()
     if args.action == "worker":
+        document = None
         for line in sys.stdin:
             job = json.loads(line)
             if job["query"]:
                 result = encode(args.socket, [job["text"]], query=True)
             else:
                 # One window per turn lets interactive queries run between them.
-                parts = windows(args.socket, job["text"])
                 i = job["part"]
+                # Retain only the unfinished document across interactive queries.
+                if not i or document != job["text"]:
+                    document = job["text"]
+                    parts = windows(args.socket, document)
                 result = [None if job["reuse"] and i == 0 else embed(args.socket, parts[i]),
                           i + 1 < len(parts)]
+                if not result[1]:
+                    document = parts = None
             print(json.dumps(result, allow_nan=False), flush=True)
         return
 

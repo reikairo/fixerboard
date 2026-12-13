@@ -218,10 +218,11 @@ async function issueEditor(issue = {}) {
   const components = await api("components");
   const creating = issue.id === undefined;
   if (!creating) await finishInlineWrites();
-  if (request !== dialogRevision || dialog.open || viewRequest || activeList !== list || current !== page ||
+  if (request !== dialogRevision || dialog.open || viewRequest || activeList !== list || (creating && current !== page) ||
       (!creating && (current?.issue.id !== issue.id || app.querySelector(".inline-control")))) return;
-  // Keep the form values and the revision they came from together until submission.
-  const initial = { ...issue };
+  // An inline save can refresh this same card while components are loading.
+  // Use the values and revision together from the latest render.
+  const initial = creating ? {} : { ...current.issue };
   const newChoice = "\nnew";
   const fields =
     (creating ? select("project", "Project", projectOptions(), filter?.get("project")) : "") +
@@ -242,11 +243,11 @@ async function issueEditor(issue = {}) {
     bugTypeInput("bug_type", initial.bug_type, "edit-bug-types") +
     field("version", "Version", initial.version);
   const form = modal(creating ? "New issue" : "Edit", fields, creating ? "Create" : "Save",
-    async ({ newComponent, ...data }) => {
+    async ({ newComponent, ...data }, form) => {
       if (data.component === newChoice) data.component = newComponent;
       if (creating) {
         const created = await api("issues", data);
-        await visit(new URL("/issues/" + created.id, location.origin));
+        await visit(new URL("/issues/" + created.id, location.origin), false, form);
       } else await mutateIssue(initial, "edit", data);
     });
   suggestBugTypes(form.elements.bug_type, () => initial.project || form.elements.project.value);
@@ -845,6 +846,10 @@ function list({ params, key, result, catalog, components }) {
   let listDirty = false;
   async function navigateList(query, { path = location.pathname, control, fromHistory = false, reset = false, editRefresh = false, sorting = false } = {}) {
     const leavingSelection = shouldLeaveSelection(query);
+    // Removing the last check returns to the previous list. Restore its
+    // applied filters, but keep any unfinished search in the input.
+    const draftSearch = leavingSelection && pageForm.elements.q.value !== (params.get("q") || "")
+      ? pageForm.elements.q.value : null;
     if (leavingSelection) {
       const previous = selectionReturnList();
       query = new URLSearchParams(previous.query);
@@ -900,7 +905,10 @@ function list({ params, key, result, catalog, components }) {
         // Refreshing the rows must not overwrite unapplied filter edits.
         if (formRevision === submittedRevision && !editRefresh) {
           if (sorting && !leavingSelection) updateSortInputs();
-          else syncFilters();
+          else {
+            syncFilters();
+            if (draftSearch !== null) pageForm.elements.q.value = draftSearch;
+          }
         }
         updateHeadings();
         updateListNav();
@@ -985,7 +993,10 @@ function list({ params, key, result, catalog, components }) {
     selectionChanged() {
       const query = pending?.query ?? params;
       if (query.get("view") === "selected")
-        navigateList(new URLSearchParams(query), { path: pending?.path ?? location.pathname });
+        navigateList(new URLSearchParams(query), {
+          path: pending?.path ?? location.pathname,
+          editRefresh: selection.size > 0 && params.get("view") === "selected",
+        });
     },
     showImported() {
       return navigateList(new URLSearchParams({ view: "selected" }), { path: "/" });
@@ -1471,7 +1482,12 @@ function isListUrl(target) {
   return target.origin === location.origin && (target.pathname === "/" || /^\/iterations\/\d+$/.test(target.pathname))
     && !["team", "projects"].includes(target.searchParams.get("view"));
 }
-async function visit(target, fromHistory = false) {
+async function visit(target, fromHistory = false, sourceForm = null) {
+  // A completed creation still belongs to its original dialog. Dismissing
+  // that dialog must not redirect a later navigation or another draft.
+  const dismissed = () => sourceForm && (!dialog.open || !sourceForm.isConnected);
+  if (dismissed()) return;
+  dialogRevision++;
   viewRequest?.abort();
   activeList?.cancel();
   const request = new AbortController();
@@ -1485,10 +1501,10 @@ async function visit(target, fromHistory = false) {
   const hideLoading = showPageLoading();
   try {
     await finishInlineWrites();
-    if (request.signal.aborted) return;
+    if (request.signal.aborted || dismissed()) return;
     const data = issue ? await api("issues/" + issue[1], undefined, request.signal)
       : await prepareList(target, state, request.signal);
-    if (request.signal.aborted) return;
+    if (request.signal.aborted || dismissed()) return;
     if (app.querySelector(".inline-control")) {
       if (fromHistory) history.replaceState(displayedState, "", displayedUrl);
       return;
@@ -1852,7 +1868,12 @@ async function mutateIssue(issue, action, params = {}) {
   const id = issue.id;
   if (current?.issue.id !== id) throw new Error("The issue is no longer open.");
   await saveIssueChange(issue, { action, ...params });
-  await refreshIssue(id);
+  // The write has committed. A failed readback must not offer to send it again.
+  try {
+    await refreshIssue(id);
+  } catch (error) {
+    notice(new Error("Saved. Reload the issue to see the changes. " + error.message));
+  }
 }
 function captureSelection() {
   const ids = [...selection];
@@ -2001,7 +2022,7 @@ async function route(action) {
           "copy",
         ),
       "Save",
-      async (d) => {
+      async (d, form) => {
         const r = await api("github", {
           project: issue?.project || d.project,
           issue: issue?.id,
@@ -2009,7 +2030,7 @@ async function route(action) {
           mode: d.mode,
         });
         if (issue && current?.issue.id === issue.id) await refreshIssue(issue.id);
-        else if (!issue) await visit(new URL("/issues/" + r.id, location.origin));
+        else if (!issue) await visit(new URL("/issues/" + r.id, location.origin), false, form);
       },
     );
   }
@@ -2052,7 +2073,7 @@ async function route(action) {
     return modal(
       "Link GitHub issue or PR",
       field("url", "GitHub URL", "", "type=url required") +
-        field("note", "Note (optional)"),
+        field("note", "Note (optional, replaces an existing note if filled)"),
       "Link",
       (d) => mutate("link", d),
     );

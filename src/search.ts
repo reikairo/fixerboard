@@ -10,7 +10,9 @@ const documents = `WITH source_docs AS (
  FROM tracker_snapshots s CROSS JOIN LATERAL jsonb_array_elements(s.payload->'comments') c
 ), fragments AS (
  SELECT s.issue_id,s.key||':'||p AS key,substr(s.body,p,1000) AS body,s.guest_visible
- FROM source_docs s CROSS JOIN LATERAL generate_series(1,greatest(1,length(s.body)),850) p
+ -- After the first fragment, emit a start only if the 150-character
+ -- overlap is followed by at least one new character.
+ FROM source_docs s CROSS JOIN LATERAL generate_series(1,greatest(1,length(s.body)-150),850) p
 ), docs AS (
  SELECT *, md5(body) AS original,
    CASE WHEN octet_length(body) >= 511 THEN 'w2:' ELSE '' END || md5(body) AS digest

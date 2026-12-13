@@ -63,7 +63,13 @@ export async function projectAction(
         "INSERT INTO tracker_issue_links(issue_id,url,note) VALUES($1,$2,$3) ON CONFLICT DO NOTHING RETURNING url",
         [id, url, note],
       );
-      return rows.length ? "Linked " + url + (note ? " — " + note : "") : null;
+      if (rows.length) return "Linked " + url + (note ? " — " + note : "");
+      if (!note) return null;
+      const updated = await q.rows(
+        "UPDATE tracker_issue_links SET note=$3 WHERE issue_id=$1 AND url=$2 AND note<>$3 RETURNING url",
+        [id, url, note],
+      );
+      return updated.length ? "Updated note for " + url + " — " + note : null;
     }
     case "suggest":
       return "Suggested correction: " + str(data.note, 3000);

@@ -14,12 +14,16 @@ const dir = await mkdtemp("/tmp/fixerboard-");
 const socket = dir + "/model.sock";
 const vector = [1, ...Array(2559).fill(0)];
 const calls = [];
+const tokenized = [];
 const gate = Promise.withResolvers(), started = Promise.withResolvers();
 const server = createServer(async (req, res) => {
   let data = "";
   for await (const chunk of req) data += chunk;
-  const { input } = JSON.parse(data);
-  if (req.url === "/tokenize") return res.end(JSON.stringify({ tokens: Array.from({length: 835}, (_, i) => i) }));
+  const { input, content } = JSON.parse(data);
+  if (req.url === "/tokenize") {
+    tokenized.push(content);
+    return res.end(JSON.stringify({ tokens: Array.from({length: 1350}, (_, i) => i) }));
+  }
   calls.push(input);
   if (calls.length === 1) {
     started.resolve();
@@ -51,10 +55,12 @@ try {
   gate.resolve();
   assert.equal(await Promise.race([indexed.promise, timeout]), 1);
   assert.deepEqual(await Promise.race([latest, timeout]), vector);
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 3);
   assert.match(calls[1], /latest$/);
+  assert.equal(calls[2][0], 892);
+  assert.deepEqual(tokenized, ["Log\n" + "a".repeat(830)]);
   assert.deepEqual(await indexCoverage(db, { role: "owner", name: "Test" }), { total: 1, indexed: 1 });
-  assert.equal((await db.rows("SELECT doc_key FROM tracker_vectors")).length, 2);
+  assert.equal((await db.rows("SELECT doc_key FROM tracker_vectors")).length, 3);
   console.log("Passed: legacy window reuse, worker output, queued cancellation and dispatch");
 } finally {
   gate.resolve();

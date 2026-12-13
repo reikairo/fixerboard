@@ -135,6 +135,32 @@ test("pgvector converts the query once for issue lists and similarity search", a
   assert.deepEqual(seen, ["rankedPage", "nearest"]);
 });
 
+test("each overlapping fragment contributes new text and obsolete tails are pruned", async () => {
+  const name = "Overlap boundaries";
+  await db.rows("INSERT INTO tracker_projects(name) VALUES($1)", [name]);
+  const { id } = await create("T", name);
+  const key = "i:" + id + ":";
+  for (const length of [850, 851, 970, 1000, 1001, 1701, 1850, 1851]) {
+    const body = "T\n" + "字".repeat(length - 3) + ".";
+    await act(one, id, "setField", { field: "description", value: body.slice(2) });
+    const docs = (await backlog(db)).filter(d => d.key.startsWith(key))
+      .sort((a, b) => Number(a.key.slice(key.length)) - Number(b.key.slice(key.length)));
+    assert.equal(docs.length, 1 + Math.max(0, Math.ceil((length - 1000) / 850)));
+    assert.equal(docs.map((d, i) => d.body.slice(i ? 150 : 0)).join(""), body);
+    for (const [i, d] of docs.entries()) assert.equal(d.key, key + (1 + 850 * i));
+  }
+  await act(one, id, "setField", { field: "description", value: "a".repeat(848) + "." });
+  const first = (await backlog(db)).find(d => d.key === key + "1");
+  const embedding = [1, ...Array(2559).fill(0)];
+  await saveVectors(db, [{ ...first, windows: [embedding] }]);
+  await db.rows("INSERT INTO tracker_vectors VALUES($1,$2,md5('.'),$3::text::real[])",
+    [key + "851", model, "{" + embedding.join(",") + "}"]);
+  await pruneVectors(db);
+  assert.deepEqual((await db.rows("SELECT doc_key FROM tracker_vectors WHERE doc_key LIKE $1", [key + "%"]))
+    .map(row => row.doc_key), [key + "1"]);
+  assert.equal((await backlog(db)).some(d => d.key.startsWith(key)), false);
+});
+
 test("long fragments keep the legacy first window until every window is ready", async () => {
   const name = "Diagnostic logs";
   await db.rows("INSERT INTO tracker_projects(name) VALUES($1)", [name]);
@@ -405,6 +431,21 @@ test("maintainer writes check the visible revision under lock and return its rep
   assert.equal(current.submission, 2);
   assert.equal(current.fix_revision, "v2");
   assert.equal(current.project_priority, "23.01");
+});
+
+test("relinking updates a changed note once and preserves it on blank or repeated input", async () => {
+  const { id } = await create("Revised reference");
+  const url = "https://github.com/example/project/pull/48";
+  await act(owner, id, "link", { url, note: "Initial" });
+  const before = await detail(db, owner, id);
+  await act(owner, id, "link", { url, note: "Corrected", revision: before.issue.revision });
+  const after = await detail(db, owner, id);
+  assert.deepEqual(after.links, [{ url, note: "Corrected" }]);
+  assert.equal(after.history.length, before.history.length + 1);
+  assert.match(after.history.at(-1).body, /Corrected/);
+  await assert.rejects(act(owner, id, "link", { url, note: "Old", revision: before.issue.revision }), { status: 409 });
+  for (const note of ["Corrected", " ", undefined]) await act(owner, id, "link", { url, note });
+  assert.deepEqual(await detail(db, owner, id), after);
 });
 
 test("a stale maintainer cannot remove a replacement link with a different note", async () => {
