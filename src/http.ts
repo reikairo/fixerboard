@@ -189,7 +189,7 @@ export function server(db: Database, config: Config) {
       if (path === "/api/statistics" && get) {
         check(v.role === "owner" || v.role === "agent", "Team access required", 403);
         return send({ ...await stats.report(url.searchParams.get("range") ?? "24h",
-          integer(url.searchParams.get("offset") ?? 0, 2147483647, 0)), cache: cache?.info() ?? null });
+          integer(url.searchParams.get("offset") ?? 0, 2147483647, 0), url.searchParams.get("snapshot")), cache: cache?.info() ?? null });
       }
       if (path === "/api/me" && get) return send(config.encodeQuery ? { ...v, semanticSearch: true } : v);
       if (path === "/api/search/coverage" && get && config.encodeQuery) return send(await indexCoverage(db, v));
@@ -282,8 +282,12 @@ export function server(db: Database, config: Config) {
             "SELECT id,project,label,created_at FROM tracker_shares ORDER BY id",
           ),
         );
-      if (path === "/api/embeddings" && get && agentOnly)
-        return send({ model, documents: await backlog(db) });
+      if (path === "/api/embeddings" && get && agentOnly) {
+        const documents = await backlog(db);
+        if (documents.length) stats.beginIndex();
+        else stats.endIndex();
+        return send({ model, documents });
+      }
       check(post, "Not found", 404);
       const d = body(req, raw);
       if (path === "/api/embeddings" && agentOnly) {

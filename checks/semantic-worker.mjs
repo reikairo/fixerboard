@@ -39,7 +39,7 @@ try {
   const deadline = AbortSignal.timeout(10000);
   const timeout = new Promise((_, reject) => deadline.addEventListener("abort", () => reject(deadline.reason)));
   service = semanticService(db, "python3", socket, {
-    indexed: indexed.resolve, indexError: () => indexed.reject(Error("Index failed")),
+    beginIndex() {}, endIndex() {}, indexed: indexed.resolve, indexError: () => indexed.reject(Error("Index failed")),
   });
   await Promise.race([started.promise, timeout, indexed.promise]);
   assert.equal(calls[0][0], 446);

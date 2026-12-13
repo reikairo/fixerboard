@@ -694,6 +694,31 @@ test("reciprocal duplicate closures leave one original", async () => {
   assert.equal((await detail(db, owner, a.id)).issue.resolution, "duplicate");
 });
 
+test("duplicate closure retires active project fields without erasing submissions or history", async () => {
+  const { id } = await create("Submitted duplicate"), original = await create("Original issue");
+  await act(one, id, "take");
+  await act(one, id, "submit", { fix_revision: "old-v1", note: "Attempt" });
+  await act(owner, id, "duplicate", { target: "#" + original.id, note: "Same problem" });
+  const fields = async () => (await db.rows(
+    "SELECT project_contact,fix_revision,project_state,submission FROM tracker_issues WHERE id=$1", [id]))[0];
+  const inactive = { project_contact: "", fix_revision: "", project_state: "", submission: 1 };
+  assert.deepEqual(await fields(), inactive);
+  const closed = await detail(db, owner, id);
+  assert.equal(closed.issue.resolution, "duplicate");
+  assert(closed.history.some(row => row.kind === "submit" && row.body.includes("old-v1")));
+  // Simulate a legacy record and verify both read paths before reopening.
+  await db.rows("UPDATE tracker_issues SET project_contact='Alpha',fix_revision='old-v1' WHERE id=$1", [id]);
+  const legacy = (await detail(db, owner, id)).issue;
+  assert.equal(legacy.fix_revision, "");
+  const list = await listIssues(db, owner, new URLSearchParams(), [id]);
+  assert.equal(list.rows[0].project_contact, "");
+  await act(owner, id, "reopen");
+  assert.deepEqual(await fields(), inactive);
+  await act(one, id, "submit", { fix_revision: "old-v1", note: "Second submission" });
+  await assert.rejects(act(owner, id, "done", { submission: 1, fix_revision: "old-v1", note: "Stale" }), { status: 409 });
+  assert.equal((await fields()).submission, 2);
+});
+
 test("mine always filters by the caller, including explicit status and assignee filters", async () => {
   const a = await create("Mine fixture A"), b = await create("Mine fixture B");
   await act(one, a.id, "claim");
@@ -724,6 +749,32 @@ test("lexical similarity finds words in different fragments of the same report",
   assert.deepEqual(hits.map(hit => hit.id), [String(id)]);
   assert.ok(hits[0].fragment.length <= 1000);
   assert.match(hits[0].fragment, /starlight.*telescope/s);
+});
+
+test("index estimates measure the active run and discard idle time", async () => {
+  const { statistics } = await import("../src/statistics.ts");
+  let now = Date.now();
+  const stats = statistics(db, () => now);
+  const index = async () => (await stats.report("1h")).index;
+  stats.beginIndex();
+  assert.equal((await index()).etaMinutes, null);
+  now += 10000;
+  stats.indexed(30);
+  const early = await index();
+  assert.equal(early.activePerMinute, 180);
+  assert.equal(early.etaMinutes, Math.ceil(early.waiting / 180));
+  now += 50000;
+  stats.indexed(30);
+  assert.equal((await index()).activePerMinute, 60);
+  stats.endIndex();
+  now += 60000;
+  stats.beginIndex();
+  assert.equal((await index()).etaMinutes, null);
+  now += 30000;
+  stats.indexed(10);
+  assert.equal((await index()).activePerMinute, 20);
+  now += 16 * 60000;
+  assert.equal((await index()).etaMinutes, null);
 });
 
 test("statistics combine active and persisted minutes, exclude query data, and expire after 30 days", async () => {
@@ -811,6 +862,29 @@ test("search traces cover the full range, keep stable pages and avoid request da
   now += 30 * 86400000;
   await fresh.flush();
   assert.deepEqual(await db.rows("SELECT * FROM tracker_search_traces"), []);
+});
+
+test("trace snapshots freeze the live minute across paging and database flushes", async () => {
+  const { statistics } = await import("../src/statistics.ts");
+  let now = Date.now();
+  const stats = statistics(db, () => now);
+  for (let i = 0; i < 51; i++) await stats.search("text", async () => {});
+  const first = await stats.report("1h", 0, "new");
+  assert(first.snapshot);
+  await stats.search("text", async () => new Promise(resolve => setTimeout(resolve, 20)));
+  const second = await stats.report("1h", 50, first.snapshot);
+  assert.equal(second.traces.count, 51);
+  assert.equal(second.traces.items.length, 1);
+  assert.equal(new Set([...first.traces.items, ...second.traces.items].map(t => t.id)).size, 51);
+  now += 60000;
+  await stats.flush();
+  assert.deepEqual((await stats.report("1h", 50, first.snapshot)).traces, second.traces);
+  assert.equal((await stats.report("1h")).traces.count, 52);
+  await assert.rejects(stats.report("7d", 50, first.snapshot), { status: 409 });
+  now += 10 * 60000;
+  await assert.rejects(stats.report("1h", 50, first.snapshot), { status: 409 });
+  now += 30 * 86400000;
+  await stats.flush();
 });
 
 test("pre-tracing summaries and retried flushes cannot duplicate or invent traces", async () => {

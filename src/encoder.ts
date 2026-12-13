@@ -101,6 +101,7 @@ export function semanticService(q: Query, python: string, socket: string, stats:
     try {
       if (prune) await pruneVectors(q);
       const docs = await backlog(q);
+      if (docs.length) stats.beginIndex();
       const batch = [];
       for (const doc of docs) {
         const windows = [];
@@ -120,8 +121,10 @@ export function semanticService(q: Query, python: string, socket: string, stats:
         }
       }
       if (docs.length === 100) delay = 0;
+      else stats.endIndex();
     } catch {
       if (!closed) {
+        stats.endIndex();
         stats.indexError();
         console.error("Could not update the semantic index. Retrying in one minute.");
       }

@@ -173,7 +173,7 @@ export function statistics(db: Query, now = Date.now) {
     for (const at of pending.keys()) if (at < minute() - 1440) pending.delete(at);
     await flush();
   }
-  async function report(range: string, offset = 0) {
+  async function capture(range: string, offset: number, freeze: boolean) {
     check(Object.hasOwn(ranges, range), "Choose 1h, 24h, 7d or 30d");
     const [span, step] = ranges[range as keyof typeof ranges];
     const end = minute(), start = end - span + 1;
@@ -200,6 +200,9 @@ export function statistics(db: Query, now = Date.now) {
       }
     }
     // Exclude this process's unflushed samples even if a flush commits during the read.
+    // Reserve this minute's ID even if the next search will be its first.
+    // A later flush must not add that search to a previously frozen page.
+    if (freeze) sample(end);
     const local = [...pending.values()].filter(s => s.minute >= start && s.minute <= end)
       .map(s => ({ ...s, traces: s.traces?.slice() }));
     for (const s of local) if (s.activity) add(s.minute, s.activity);
@@ -221,23 +224,80 @@ export function statistics(db: Query, now = Date.now) {
     const [size] = await db.rows(`SELECT pg_database_size(current_database())::float8 AS database,
       pg_total_relation_size('tracker_vectors')::float8 AS vectors`);
     const waiting = coverage.total - coverage.indexed;
-    const rate = recent / 15;
-    return {
+    const rate = indexRate();
+    const data = {
       range, bucketMinutes: step, generatedAt: now(),
       searches: summary(totals),
       traces: { ...await tracePage(db, start, end, offset, local), count: totals.profile.count,
         profiles: Object.fromEntries(modes.map(mode => [mode, byMode[mode].profile])) },
       modes: Object.fromEntries(modes.map(mode => [mode, summary(byMode[mode])])),
       index: { model, ready: coverage.indexed, total: coverage.total, waiting, indexed, errors: indexErrors,
-        perMinute: rate, etaMinutes: !waiting ? 0 : rate ? Math.ceil(waiting / rate) : null },
+        perMinute: recent / 15, activePerMinute: rate, etaMinutes: !waiting ? 0 : rate ? Math.ceil(waiting / rate) : null },
       server: { cpuPercent: latest?.cpu ?? null, cpuCount: cpus().length, memoryBytes: latest?.memory ?? (await hostCounters()).memory,
         totalMemoryBytes: totalmem(), modelReadBytes: latest?.reads ?? null, databaseBytes: size.database, vectorBytes: size.vectors },
       series: groups.map(({ counts, ...info }) => ({ ...info, ...summary(counts) })),
     };
+    return { data, start, end, local };
+  }
+
+  // Retain only the first report and its unflushed samples. Historical traces
+  // stay in PostgreSQL and are paged using the original window and exclusions.
+  const snapshots = new Map<string, Awaited<ReturnType<typeof capture>>>();
+  async function report(range: string, offset = 0, snapshot?: string | null) {
+    const cutoff = now() - 10 * 60000;
+    for (const [id, entry] of snapshots)
+      if (entry.data.generatedAt <= cutoff) snapshots.delete(id);
+    if (snapshot && snapshot !== "new") {
+      const saved = snapshots.get(snapshot);
+      check(saved && saved.data.range === range, "Trace selection expired. Refresh statistics.", 409);
+      const { data, start, end, local } = saved;
+      const page = await tracePage(db, start, end, offset, local);
+      check(page.items.length === Math.max(0, Math.min(page.pageSize, data.traces.count - offset)),
+        "Trace selection expired. Refresh statistics.", 409);
+      return { ...data, snapshot, traces: { ...data.traces, ...page } };
+    }
+    const entry = await capture(range, offset, snapshot === "new");
+    if (snapshot !== "new" || !entry.data.traces.more) return entry.data;
+    const id = randomUUID();
+    if (snapshots.size >= 16) snapshots.delete(snapshots.keys().next().value!);
+    snapshots.set(id, entry);
+    return { ...entry.data, snapshot: id };
+  }
+
+  // Use elapsed work time, including time spent waiting for the shared model.
+  // Combine saves in one-second buckets and smooth over at most 15 minutes.
+  let started: number | undefined;
+  const progress = new Map<number, number>();
+  function beginIndex() {
+    started ??= now();
+  }
+  function endIndex() {
+    started = undefined;
+    progress.clear();
+  }
+  function indexRate() {
+    if (started === undefined || !progress.size) return null;
+    const at = now();
+    const since = Math.max(started, at - 15 * 60000);
+    if (at - since < 1000) return null;
+    let count = 0;
+    for (const [second, n] of progress)
+      if (second >= Math.floor(since / 1000)) count += n;
+    return count ? count * 60000 / (at - since) : null;
   }
   return {
-    search, report, flush,
-    indexed(count: number) { if (count) activity().indexed += count; },
+    search, report, flush, beginIndex, endIndex,
+    indexed(count: number) {
+      if (!count) return;
+      activity().indexed += count;
+      beginIndex();
+      const second = Math.floor(now() / 1000);
+      progress.set(second, (progress.get(second) ?? 0) + count);
+      for (const old of progress.keys()) {
+        if (old >= second - 900) break;
+        progress.delete(old);
+      }
+    },
     indexError() { activity().indexErrors++; },
     start() {
       const update = () => {
@@ -250,6 +310,7 @@ export function statistics(db: Query, now = Date.now) {
       timer.unref();
     },
     async close() {
+      snapshots.clear();
       clearInterval(timer);
       await sampling;
       await flush(true);

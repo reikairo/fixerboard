@@ -29,3 +29,32 @@ class TokenWindows(unittest.TestCase):
              patch.object(semantic, "embed", return_value=[0.5]) as embed:
             self.assertEqual(semantic.index_item("socket", doc)["windows"], [None, [0.5]])
             embed.assert_called_once_with("socket", list(range(446, 835)))
+
+    def test_query_repeats_instruction_and_combines_every_window(self):
+        text = "л" * 450
+        tokens = list(range(1010))
+        def tokenize(_, route, payload):
+            self.assertEqual(route, "/tokenize")
+            if payload["content"] == semantic.QUERY_PREFIX:
+                return {"tokens": [-3, -2]}
+            return {"tokens": tokens + ([-1] if payload["add_special"] else [])}
+
+        with patch.object(semantic, "model_request", side_effect=tokenize), \
+             patch.object(semantic, "embed", side_effect=[[1, 0], [0, 1], [0, 1]]) as embed:
+            result, = semantic.encode("socket", [text], query=True)
+            parts = [call.args[1] for call in embed.call_args_list]
+            self.assertEqual(len(parts), 3)
+            for part in parts:
+                self.assertEqual(part[:2], [-3, -2])
+                self.assertEqual(part[-1], -1)
+                self.assertLessEqual(len(part), 511)
+            self.assertEqual(parts[-1][-2], tokens[-1])
+            self.assertAlmostEqual(result[0], 1 / 5**0.5)
+            self.assertAlmostEqual(result[1], 2 / 5**0.5)
+
+    def test_short_query_is_unchanged(self):
+        with patch.object(semantic, "model_request") as tokenize, \
+             patch.object(semantic, "embed", return_value=[0.6, 0.8]) as embed:
+            self.assertEqual(semantic.encode("socket", ["resize"], query=True), [[0.6, 0.8]])
+            embed.assert_called_once_with("socket", semantic.QUERY_PREFIX + "resize")
+            tokenize.assert_not_called()

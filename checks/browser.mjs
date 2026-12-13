@@ -104,6 +104,24 @@ async function checkSelectionEdits(owner, origin) {
   await page.goto(list);
   const a = await pick(1).getAttribute("data-id"), b = await pick(2).getAttribute("data-id");
   await pick(1).check();
+  const components = origin + "/api/components";
+  const componentsGate = Promise.withResolvers();
+  await page.route(components, async route => {
+    await componentsGate.promise;
+    await route.continue();
+  }, { times: 1 });
+  const loading = page.waitForRequest(components);
+  try {
+    await page.locator('[data-action="new"]').click();
+    await loading;
+    await page.locator('[data-action="selectIds"]').click();
+    await dialog.locator("[name=references]").fill("draft IDs");
+  } finally {
+    componentsGate.resolve();
+  }
+  await expect(page.locator('[data-action="new"]')).toBeEnabled();
+  await expect(dialog.locator("[name=references]")).toHaveValue("draft IDs");
+  await page.keyboard.press("Escape");
   const resolve = origin + "/api/issues/resolve";
   const delayedList = Promise.withResolvers();
   await page.route(resolve, async route => {
@@ -122,6 +140,8 @@ async function checkSelectionEdits(owner, origin) {
   await expect(page.locator('[data-action="listIds"]')).toBeEnabled();
   await expect(dialog.locator("[name=references]")).toHaveValue("PAGE-2, PAGE-3");
   await page.keyboard.press("Escape");
+  const pendingQuery = page.locator("#filters [name=q]");
+  await pendingQuery.fill("unsubmitted text");
   const release = Promise.withResolvers();
   await page.route(resolve, async route => {
     const response = await route.fetch();
@@ -144,8 +164,24 @@ async function checkSelectionEdits(owner, origin) {
   await page.waitForLoadState("networkidle");
   await expect(pick(1)).toBeChecked();
   await expect(pick(2)).not.toBeChecked();
-  await apply.click();
+  const saving = Promise.withResolvers();
+  const batchURL = origin + "/api/batch";
+  await page.route(batchURL, async route => {
+    await saving.promise;
+    await route.continue();
+  }, { times: 1 });
+  const sent = page.waitForRequest(batchURL);
+  try {
+    await apply.click();
+    await sent;
+    await expect(dialog.locator("[name=value]")).toBeDisabled();
+    await expect(dialog.locator("[name=field]")).toBeDisabled();
+  } finally {
+    saving.resolve();
+  }
   await expect(dialog).toHaveCount(0);
+  await expect(pendingQuery).toHaveValue("unsubmitted text");
+  await pendingQuery.fill("Pager fixture");
   assert.equal((await issue(a)).version, "v70");
   assert.equal((await issue(b)).version, "v1");
 
@@ -160,6 +196,7 @@ async function checkSelectionEdits(owner, origin) {
   await change(offPage, { action: "setField", field: "description", value: "Concurrent edit" });
   await apply.click();
   await expect(dialog.getByRole("alert")).toContainText("Nothing was saved");
+  await expect(dialog.locator("textarea")).toBeEditable();
   await expect(dialog.locator("textarea")).toHaveValue("Draft");
   assert.equal((await issue(a)).description, before);
   assert.equal((await issue(offPage)).description, "Concurrent edit");
@@ -711,8 +748,16 @@ try {
   for (let i = 0; i < 51; i++)
     assert.equal((await owner.request.get(origin + "/api/issues?q=fixture")).status(), 200);
   await statsPage.locator("#stats-refresh").click();
+  await expect(graph.getByRole("button", { name: "More requests" })).toBeVisible();
+  const firstPage = await choice.locator("option[value]:not([disabled])").evaluateAll(options => options.map(o => o.value));
+  const caption = await graph.locator(".stats-caption .meta").textContent();
+  assert.equal((await owner.request.get(origin + "/api/issues?q=fixture")).status(), 200);
   await graph.getByRole("button", { name: "More requests" }).click();
   await expect(graph.locator(".trace-tools")).toContainText("51–");
+  await expect(graph.locator(".stats-caption .meta")).toHaveText(caption);
+  const nextPage = await choice.locator("option[value]:not([disabled])").evaluateAll(options => options.map(o => o.value));
+  assert.equal(firstPage.length, 50);
+  assert(nextPage.length && nextPage.every(id => !firstPage.includes(id)));
   await expect(graph.locator("[data-view=slowest]")).toHaveAttribute("aria-pressed", "false");
   await graph.locator("[data-view=slowest]").click();
   await expect(graph.locator("[data-view=slowest]")).toHaveAttribute("aria-pressed", "true");

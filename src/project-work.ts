@@ -104,7 +104,7 @@ export async function projectAction(
           [id, url],
         );
       await q.rows(
-        "UPDATE tracker_issues SET project_state='review',fix_revision=$2,submission=submission+1 WHERE id=$1",
+        "UPDATE tracker_issues SET project_state='review',project_contact=CASE WHEN project_state='' THEN '' ELSE project_contact END,fix_revision=$2,submission=submission+1 WHERE id=$1",
         [id, revision],
       );
       return (
@@ -128,7 +128,7 @@ export async function projectAction(
       check(canonical, "Related issue not found", 404);
       const reason = str(data.note, 3000);
       await q.rows(
-        "UPDATE tracker_issues SET resolution='duplicate',status='done',project_state='',next_step='' WHERE id=$1",
+        "UPDATE tracker_issues SET resolution='duplicate',status='done',project_state='',project_contact='',fix_revision='',next_step='' WHERE id=$1",
         [id],
       );
       return "Closed as duplicate of " + canonical.source_id + ": " + reason;

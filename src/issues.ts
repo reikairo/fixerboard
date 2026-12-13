@@ -6,7 +6,10 @@ import { model, rankedSearch, vector } from "./search.ts";
 
 const summary =
   "id, project, source_id, title, withdrawn, status, component, bug_type, severity, version";
-const collaboration = ",project_priority::text AS project_priority,project_state,project_contact,fix_revision,submission,resolution";
+// Legacy duplicate closures and reopens could leave obsolete project details.
+const collaboration = `,project_priority::text AS project_priority,project_state,
+  CASE WHEN project_state='' THEN '' ELSE project_contact END AS project_contact,
+  CASE WHEN resolution='duplicate' THEN '' ELSE fix_revision END AS fix_revision,submission,resolution`;
 const internal =
   ", verifier, revision, assignee, next_step, iteration_id, guest_visible, updated_at";
 // Only changes visible to the project should invalidate a maintainer's form.
@@ -462,7 +465,7 @@ export async function change(q: Query, m: Member | Maintainer, id: number, d: Ro
         status = "open";
         assignee = null;
         step = "";
-        await q.rows("UPDATE tracker_issues SET resolution='',project_state='',fix_revision='' WHERE id=$1",[id]);
+        await q.rows("UPDATE tracker_issues SET resolution='',project_state='',project_contact='',fix_revision='' WHERE id=$1",[id]);
         message = "Reopened";
       }
       if (d.action === "defer") {

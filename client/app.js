@@ -155,7 +155,9 @@ function checkbox(name, label, on = false) {
     "</label>"
   );
 }
+let dialogRevision = 0;
 function modal(title, fields, submit, fn) {
+  dialogRevision++;
   dialog.innerHTML =
     "<h2>" +
     esc(title) +
@@ -168,16 +170,22 @@ function modal(title, fields, submit, fn) {
     '</button></div><p role="alert"></p></form>';
   dialog.querySelector("form").onsubmit = async (e) => {
     e.preventDefault();
-    const form = e.currentTarget,
-      button = e.submitter;
-    button.disabled = true;
+    const form = e.currentTarget;
+    if (form.hasAttribute("aria-busy")) return;
+    // Read the values before disabling fields. Preserve read-only copy boxes
+    // and restore exactly the controls that were enabled if the save fails.
+    const data = Object.fromEntries(new FormData(form));
+    const controls = form.querySelectorAll("input:enabled:not([readonly]), textarea:enabled:not([readonly]), select:enabled, button.primary");
+    form.setAttribute("aria-busy", "true");
+    for (const control of controls) control.disabled = true;
     try {
-      await fn(Object.fromEntries(new FormData(form)), form);
+      await fn(data, form);
       if (dialog.open && form.isConnected) dialog.close();
     } catch (err) {
       form.querySelector('[role="alert"]').textContent = err.message;
     } finally {
-      button.disabled = false;
+      for (const control of controls) control.disabled = false;
+      form.removeAttribute("aria-busy");
     }
   };
   dialog.showModal();
@@ -205,12 +213,13 @@ function suggestBugTypes(input, project) {
   if (document.activeElement === input) void refresh();
 }
 async function issueEditor(issue = {}) {
+  const request = ++dialogRevision;
+  const list = activeList, page = current;
   const components = await api("components");
   const creating = issue.id === undefined;
-  if (!creating) {
-    await finishInlineWrites();
-    if (current?.issue.id !== issue.id || viewRequest || app.querySelector(".inline-control")) return;
-  }
+  if (!creating) await finishInlineWrites();
+  if (request !== dialogRevision || dialog.open || viewRequest || activeList !== list || current !== page ||
+      (!creating && (current?.issue.id !== issue.id || app.querySelector(".inline-control")))) return;
   // Keep the form values and the revision they came from together until submission.
   const initial = { ...issue };
   const newChoice = "\nnew";
@@ -971,7 +980,7 @@ function list({ params, key, result, catalog, components }) {
         sortOrder(params).some(key => [sortKey, "updated"].includes(key.replace(/^-/, "")));
       if (field && affectsRows) listDirty = true;
       if (listDirty && !pending && !viewRequest && !app.querySelector("[data-inline] .inline-control"))
-        navigateList(new URLSearchParams(params), { fromHistory: true, editRefresh: true });
+        this.refreshRows();
     },
     selectionChanged() {
       const query = pending?.query ?? params;
@@ -982,6 +991,7 @@ function list({ params, key, result, catalog, components }) {
       return navigateList(new URLSearchParams({ view: "selected" }), { path: "/" });
     },
     cancel: () => pending?.controller.abort(),
+    refreshRows: () => navigateList(new URLSearchParams(params), { fromHistory: true, editRefresh: true }),
     restore: () => navigateList(new URLSearchParams(history.state?.issueQuery ?? location.search), { fromHistory: true }),
     dispose() {
       lifetime.abort();
@@ -1881,7 +1891,7 @@ async function bulkFieldDialog() {
         activeList?.refreshIterations();
       }
       if (key === "component") await activeList?.refreshComponents();
-      if (activeList === list) await list.restore();
+      if (activeList === list) await list.refreshRows();
     });
   const render = () => {
     const key = form.elements.field.value;

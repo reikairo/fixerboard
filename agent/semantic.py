@@ -2,6 +2,7 @@
 import argparse
 import http.client
 import json
+import math
 import os
 import socket
 from pathlib import Path
@@ -39,20 +40,27 @@ def model_request(path, route, payload):
         connection.close()
 
 
-def windows(path, text):
+def windows(path, text, query=False):
     # The last token is the Qwen pooling token. Keep the original first
     # window so existing embeddings can be retained during the upgrade.
-    if len(text.encode("utf-8")) < MAX_INPUT_TOKENS:
-        return [text]
-    tokens = model_request(path, "/tokenize", {"content": text, "add_special": True})["tokens"]
+    value = QUERY_PREFIX + text if query else text
+    if len(value.encode("utf-8")) < MAX_INPUT_TOKENS:
+        return [value]
+    tokens = model_request(path, "/tokenize", {"content": value, "add_special": True})["tokens"]
     if len(tokens) <= MAX_INPUT_TOKENS:
-        return [text]
-    width = MAX_INPUT_TOKENS - 1
-    overlap = 64
+        return [value]
+    header = []
     content = tokens[:-1]
+    if query:
+        # Each window is an independent retrieval request. Repeat the
+        # instruction without counting it as part of the text overlap.
+        header = model_request(path, "/tokenize", {"content": QUERY_PREFIX, "add_special": False})["tokens"]
+        content = model_request(path, "/tokenize", {"content": text, "add_special": False})["tokens"]
+    width = MAX_INPUT_TOKENS - 1 - len(header)
+    overlap = 64
     parts = []
     for start in range(0, len(content), width - overlap):
-        parts.append(content[start:start + width] + tokens[-1:])
+        parts.append(header + content[start:start + width] + tokens[-1:])
         if start + width >= len(content):
             break
     return parts
@@ -71,9 +79,17 @@ def embed(path, value):
 def encode(path, texts, query=False):
     vectors = []
     for text in texts:
-        parts = windows(path, QUERY_PREFIX + text if query else text)
-        for value in (parts[:1] if query else parts):
-            vectors.append(embed(path, value))
+        parts = windows(path, text, query=query)
+        encoded = [embed(path, value) for value in parts]
+        if query and len(encoded) > 1:
+            # The query cache and the SQL ranking both use one unit vector.
+            combined = [math.fsum(column) for column in zip(*encoded)]
+            norm = math.sqrt(math.fsum(x * x for x in combined))
+            if not norm:
+                raise ValueError("Empty query embedding")
+            vectors.append([x / norm for x in combined])
+        else:
+            vectors.extend(encoded)
     return vectors
 
 

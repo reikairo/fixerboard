@@ -50,7 +50,7 @@ function statisticsPage() {
         : '<div class="stats-empty">No searches in this period</div>'}
       <div class="stats-axis"><span>${esc(date(series[0].at))}</span><span>${esc(date(data.generatedAt))}</span></div></section>`;
   }
-  let offset = 0, traceState = { all: false };
+  let snapshot, paging = false, traceState = { all: false };
   function render(data) {
     const { searches: all, index, server, cache } = data;
     const reused = all.hit + all.shared, requests = reused + all.miss;
@@ -78,7 +78,9 @@ function statisticsPage() {
       <div class="stats-pair"><section class="card"><h3>Indexing</h3><div class="meta">${esc(index.model)}</div>
       <progress aria-label="Indexed fragments" value="${index.ready}" max="${index.total || 1}"></progress>
       ${details([["Waiting",number(index.waiting)],["Fragments saved", number(index.indexed)],["Indexing errors",number(index.errors)],
-        ["Last 15 minutes",index.perMinute.toFixed(2) + " fragments/min"],["Estimated time left",eta === 0 ? "Up to date" : eta == null ? "—" : eta + " min"]])}
+        ["Last 15 minutes",index.perMinute.toFixed(2) + " fragments/min"],
+        ["Current run",index.activePerMinute == null ? "—" : index.activePerMinute.toFixed(2) + " fragments/min"],
+        ["Estimated time left",eta === 0 ? "Up to date" : eta == null ? "—" : eta + " min"]])}
       </section><section class="card"><h3>Server</h3>
       ${details([["CPU · " + server.cpuCount + " logical cores",server.cpuPercent == null ? "—" : server.cpuPercent + "%"],
         ["Memory used",bytes(server.memoryBytes) + " / " + bytes(server.totalMemoryBytes)],["Model disk reads · last minute",bytes(server.modelReadBytes)],
@@ -87,23 +89,30 @@ function statisticsPage() {
         ["Embedding requests pending",cache ? cache.pending : "—"]])}</section></div>
       <p class="meta">Server resources and index coverage show current values. A dash means no measurement is available. Statistics contain no search text.</p>`;
     traceGraph(content.querySelector(".trace-panel"), data, traceState, page => {
-      offset = page;
-      void update();
+      void update(page, snapshot);
     });
   }
   let controller;
-  async function update() {
+  async function update(offset = 0, frozen = null) {
     controller?.abort();
     const request = controller = new AbortController();
     for (const button of controls) button.setAttribute("aria-pressed", String(button.dataset.range === period));
     refresh.disabled = true;
     try {
-      const data = await api("statistics?range=" + period + "&offset=" + offset, undefined, request.signal);
+      const query = new URLSearchParams({ range: period, offset, snapshot: frozen || "new" });
+      const data = await api("statistics?" + query, undefined, request.signal);
       if (request.signal.aborted) return;
+      snapshot = data.snapshot;
+      paging = !!frozen;
       render(data);
-      status.textContent = "Updated " + new Date(data.generatedAt).toLocaleTimeString() + " · Refreshes every minute";
+      status.textContent = "Updated " + new Date(data.generatedAt).toLocaleTimeString() +
+        (paging ? " · Paused while browsing traces. Refresh for new searches." : " · Refreshes every minute");
     } catch (error) {
       if (request.signal.aborted) return;
+      if (error.status === 409 && frozen) {
+        traceState = { all: false };
+        return update();
+      }
       if (error.status === 401 || error.status === 403) { content.replaceChildren(); location.replace("/"); return; }
       status.textContent = "Could not update statistics. " + error.message;
     } finally {
@@ -111,7 +120,7 @@ function statisticsPage() {
     }
   }
   for (const button of controls) button.onclick = () => {
-    offset = 0;
+    snapshot = null;
     traceState = { all: false };
     period = button.dataset.range;
     history.replaceState(null, "", "?range=" + period);
@@ -119,7 +128,10 @@ function statisticsPage() {
     status.textContent = "Loading statistics…";
     void update();
   };
-  refresh.onclick = update;
-  setInterval(() => { if (!document.hidden && !refresh.disabled) void update(); }, 60000);
+  refresh.onclick = () => {
+    if (paging) traceState = { all: false };
+    void update();
+  };
+  setInterval(() => { if (!paging && !document.hidden && !refresh.disabled) void update(); }, 60000);
   return update();
 }
