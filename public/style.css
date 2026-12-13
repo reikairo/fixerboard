@@ -242,19 +242,22 @@ input[type="checkbox"] {
 .type-list dt { color: var(--violet); font-size: 13px; font-weight: 600; }
 .type-list dd { margin: 4px 0 0; }
 .type-list small { display: block; margin-top: 14px; }
-.type-value { display: inline-flex; flex-wrap: wrap; align-items: baseline; max-width: 100%; }
-.type-value > :first-child { min-width: 0; overflow-wrap: anywhere; }
-.type-info {
-  flex: none;
-  padding: 4px;
-  min-height: 28px;
+.type-value { overflow-wrap: anywhere; }
+.type-value .inline-value { padding: 0; cursor: pointer; }
+.type-value .inline-value:focus-visible { outline: 1px dashed currentColor; }
+.type-value .type-info {
+  padding: 0;
   border: 0;
   background: transparent;
   color: var(--violet);
+  font: inherit;
+  white-space: nowrap;
 }
+.type-info:hover { text-decoration: underline; }
 .type-value:has(.inline-editor) .type-info { display: none; }
 @media (any-pointer: coarse) {
-  .type-info { min-width: 36px; min-height: 40px; }
+  .type-info { position: relative; }
+  .type-info::after { content: ""; position: absolute; inset: -3px; }
 }
 .type-hint {
   position: fixed;

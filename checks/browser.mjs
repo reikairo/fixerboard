@@ -56,9 +56,33 @@ async function checkHelp(owner, origin, apiOrigin, pair) {
   await expect(card).toContainText("New definition");
   await card.getByRole("link").click();
   await expect(page.locator(".finding")).toHaveCount(1);
-  const label = page.locator('[data-inline="bug_type"] button');
+  const label = page.locator('[data-inline="bug_type"]').getByRole("button");
   const info = page.getByRole("button", {name:/Bug type definition for/});
   const hint = page.getByRole("tooltip");
+  // Leave room for "result (?)" on line two, but not for the full name.
+  const inline = await page.locator(".type-value").evaluate(field => {
+    const sample = document.createElement("div");
+    sample.style.width = "11ch";
+    sample.append(field.cloneNode(true));
+    document.body.append(sample);
+    const range = document.createRange();
+    range.selectNodeContents(sample.querySelector(".inline-value"));
+    const lines = [...range.getClientRects()];
+    const help = sample.querySelector(".type-info");
+    const box = help.getBoundingClientRect();
+    const last = lines.at(-1);
+    const result = {
+      text: sample.textContent,
+      lines: lines.length,
+      sameLine: box.top < last.bottom && box.bottom > last.top,
+      gap: box.left - last.right,
+    };
+    sample.remove();
+    return result;
+  });
+  assert.equal(inline.text, "Incorrect result (?)");
+  assert.equal(inline.lines, 2);
+  assert(inline.sameLine && inline.gap > 0 && inline.gap < 8, JSON.stringify(inline));
   let lookups = 0;
   page.on("request", req => {
     if (req.url().includes("/api/bug-types/dictionary?project=")) lookups++;
@@ -84,6 +108,9 @@ async function checkHelp(owner, origin, apiOrigin, pair) {
   await expect(hint).toContainText("New definition");
   await page.keyboard.press("Escape");
   await expect(hint).toHaveCount(0);
+  await label.press("Enter");
+  await expect(page.locator('[data-inline="bug_type"] input')).toBeFocused();
+  await page.keyboard.press("Escape");
   assert.equal(lookups, 1);
   await page.locator(".finding > a").click();
   await expect(page.locator("aside")).toBeVisible();

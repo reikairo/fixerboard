@@ -1163,7 +1163,7 @@ function issueValue(r, key) {
   if (key !== "bug_type") return value;
   return '<span class="type-value" data-type-id="' + esc(r.id) + '">' +
     (canEditField(r, key) ? value : '<span>' + value + '</span>') +
-    '<button type="button" class="type-info" aria-expanded="false"' +
+    ' <button type="button" class="type-info" aria-expanded="false"' +
     (r.bug_type ? "" : " hidden") + '>(?)</button></span>';
 }
 function issueField(r, key) {
@@ -1173,6 +1173,8 @@ function issueField(r, key) {
   const attrs = ' data-inline="' + key + '" data-issue="' + esc(r.id) + '"';
   const label = ' aria-label="' + esc("Edit " + fieldLabels[key].toLowerCase() + " for " + r.source_id) + '"';
   if (description) return '<div' + attrs + '><div class="editable-description" role="button" tabindex="0"' + label + '>' + display + '</div></div>';
+  // An inline label lets the help button follow the last line of a wrapped name.
+  if (key === "bug_type") return '<span' + attrs + '><span class="inline-value" role="button" tabindex="0"' + label + '>' + display + '</span></span>';
   const cls = key === "project_priority" ? "inline-value priority-value" : "inline-value";
   return '<span' + attrs + '><button type="button" class="' + cls + '"' + label + '>' + display + '</button></span>';
 }
@@ -1197,7 +1199,7 @@ function bindFields(root, rows) {
       if (event.target.closest("a") || (key === "description" && !window.getSelection().isCollapsed)) return;
       editField(cell, button, r, key);
     };
-    if (key === "description") button.onkeydown = event => {
+    if (button.matches('[role="button"]')) button.onkeydown = event => {
       if (event.target === button && ["Enter", " "].includes(event.key)) {
         event.preventDefault();
         editField(cell, button, r, key);

@@ -73,7 +73,7 @@ function bindTypeHints(root, issues) {
       field.append(tip);
       info.setAttribute("aria-expanded", "true");
       info.setAttribute("aria-describedby", tip.id);
-      label.querySelector("button")?.setAttribute("aria-describedby", tip.id);
+      label.querySelector(".inline-value")?.setAttribute("aria-describedby", tip.id);
       tip.showPopover();
       positionTypeHint(tip, field);
       try {
