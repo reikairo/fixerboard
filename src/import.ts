@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { migrate, openDatabase } from "./db.ts";
-import { parseReport, reportFormat } from "./catalog.ts";
+import { decodeReport, parseReport, reportFormat } from "./catalog.ts";
 
 const args = process.argv.slice(2);
 const dryRun = args[0] === "--dry-run";
@@ -8,7 +8,7 @@ if (args.length !== (dryRun ? 2 : 1)) {
   throw new Error("Usage: npm run import -- [--dry-run] report.{csv,json,md}");
 }
 const filename = args.at(-1)!;
-const report = await readFile(filename, "utf8");
+const report = decodeReport(await readFile(filename));
 const db = await openDatabase();
 try {
   if (!dryRun) await migrate(db);

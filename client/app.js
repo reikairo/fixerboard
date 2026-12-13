@@ -156,6 +156,29 @@ function checkbox(name, label, on = false) {
   );
 }
 let dialogRevision = 0;
+// Keep interrupted comments in this document only, including their original audience.
+const commentDrafts = new Map();
+const postingComments = new Set();
+function rememberComment(form) {
+  const id = form?.dataset.commentIssue;
+  if (!id || !form.elements.body.value) return;
+  commentDrafts.set(id, { body: form.elements.body.value, visible: form.elements.visible?.checked });
+}
+function reportFormError(form, error) {
+  if (dialog.open && form.isConnected) {
+    form.querySelector('[role="alert"]').textContent = error.message;
+    return;
+  }
+  rememberComment(form);
+  let message = form.dataset.title + ". " + error.message;
+  if (form.dataset.commentIssue) {
+    const reason = error.status === 409 ? "The issue changed. Review the latest version before retrying." : error.message;
+    message = "Comment on " + form.dataset.sourceId + ". " + reason + " Open Comment to recover your draft.";
+  }
+  notice(message);
+  // A newer modal obscures the page banner. Give it a full reading interval after dismissal.
+  if (dialog.open) dialog.addEventListener("close", () => notice(message), { once: true });
+}
 function modal(title, fields, submit, fn) {
   dialogRevision++;
   dialog.innerHTML =
@@ -168,9 +191,10 @@ function modal(title, fields, submit, fn) {
     '<button class="primary">' +
     esc(submit) +
     '</button></div><p role="alert"></p></form>';
-  dialog.querySelector("form").onsubmit = async (e) => {
+  const form = dialog.querySelector("form");
+  form.dataset.title = title;
+  form.onsubmit = async (e) => {
     e.preventDefault();
-    const form = e.currentTarget;
     if (form.hasAttribute("aria-busy")) return;
     // Read the values before disabling fields. Preserve read-only copy boxes
     // and restore exactly the controls that were enabled if the save fails.
@@ -182,14 +206,14 @@ function modal(title, fields, submit, fn) {
       await fn(data, form);
       if (dialog.open && form.isConnected) dialog.close();
     } catch (err) {
-      form.querySelector('[role="alert"]').textContent = err.message;
+      reportFormError(form, err);
     } finally {
       for (const control of controls) control.disabled = false;
       form.removeAttribute("aria-busy");
     }
   };
   dialog.showModal();
-  return dialog.querySelector("form");
+  return form;
 }
 function projectOptions() {
   return projects.map((x) => [x.name, x.name]);
@@ -563,15 +587,10 @@ async function prepareList(target, state, signal) {
   if (iteration) params.set("iteration", iteration);
   const catalog = await api("components?group=project", undefined, signal);
   const components = componentsFor(catalog, params.get("project"));
-  const invalidComponent = params.has("component") && !components.includes(params.get("component"));
-  if (invalidComponent) {
-    params.delete("component");
-    params.delete("page");
-  }
   if (!me.semanticSearch) params.delete("mode");
   const initialQuery = params.toString();
   const result = await fetchList(params, signal);
-  if (invalidComponent || params.toString() !== initialQuery) target.search = params.toString();
+  if (params.toString() !== initialQuery) target.search = params.toString();
   return { params, key, result, catalog, components };
 }
 function list({ params, key, result, catalog, components }) {
@@ -614,7 +633,7 @@ function list({ params, key, result, catalog, components }) {
   const form =
     select("project", "Project", projectOptions(), params.get("project"), true) +
     (collaborator() ? select("project_state","Project work",Object.entries(projectStates),params.get("project_state"),true) : "") +
-    select("component", "Component", componentOptions(components), params.get("component"), true) +
+    select("component", "Component", componentOptions(components, params.get("component")), params.get("component"), true) +
     '<label class="search">Search<input name="q" type="search" placeholder="ID, description, or component…" value="' +
     esc(params.get("q")) +
     '"></label>' +
@@ -735,15 +754,17 @@ function list({ params, key, result, catalog, components }) {
       }
     }
   }
-  function syncFilters() {
-    projectPicker.value = params.get("project") || "";
-    projectPicker.onchange();
+  function syncFilters(edited) {
+    if (!edited.has("project")) {
+      projectPicker.value = params.get("project") || "";
+      projectPicker.onchange();
+    }
     for (const name of ["component", "bug_type", "q", "mode", "version", "status", "project_state", "severity", "assignee", "iteration"]) {
+      if (edited.has(name) || (name === "component" && edited.has("project"))) continue;
       if (pageForm.elements[name]) pageForm.elements[name].value = params.get(name) || "";
     }
-    if (pageForm.elements.free) pageForm.elements.free.checked = params.get("free") === "1";
+    if (pageForm.elements.free && !edited.has("free")) pageForm.elements.free.checked = params.get("free") === "1";
     syncAssignmentControls();
-    updateSortInputs();
   }
   function updateSortInputs() {
     const order = sortOrder(params);
@@ -758,8 +779,11 @@ function list({ params, key, result, catalog, components }) {
     }
   }
   updateSortInputs();
-  let formRevision = 0;
-  pageForm.oninput = () => { formRevision++; };
+  let searchEdited = false;
+  pageForm.oninput = ({ target }) => {
+    if (target.name === "q") searchEdited = true;
+    pending?.edited.add(target.name);
+  };
   const selectionButton = app.querySelector("#show-selected");
   if (selectionButton) selectionButton.onclick = () => {
     if (params.get("view") === "selected") {
@@ -887,7 +911,7 @@ function list({ params, key, result, catalog, components }) {
     const leavingSelection = shouldLeaveSelection(query);
     // Keep unapplied text separate from the filters that produced the rows.
     const switchingSelection = (query.get("view") === "selected") !== (params.get("view") === "selected");
-    const draftSearch = (leavingSelection || switchingSelection) && pageForm.elements.q.value !== (params.get("q") || "")
+    const draftSearch = (leavingSelection || switchingSelection) && searchEdited
       ? pageForm.elements.q.value : null;
     if (leavingSelection) {
       const previous = selectionReturnList();
@@ -898,8 +922,11 @@ function list({ params, key, result, catalog, components }) {
     viewRequest?.abort();
     pending?.controller.abort();
     const controller = new AbortController();
-    const submittedRevision = formRevision;
-    pending = { controller, query, path, changingList: !control };
+    // Sorting inherits the pending query, including any reset or view change.
+    // Only edits made since that request started should survive its filter sync.
+    const edited = sorting && pending ? pending.edited : new Set();
+    const syncForm = !control && !editRefresh && (!sorting || pending?.syncForm || switchingSelection || leavingSelection);
+    pending = { controller, query, path, changingList: !control, edited, syncForm };
     // A page number belongs to the displayed result set. Wait for new filters
     // before allowing page changes, but keep fast page-to-page navigation.
     if (!control)
@@ -942,13 +969,14 @@ function list({ params, key, result, catalog, components }) {
       lastPage = Math.max(1, Math.ceil(next.total / 50));
       if (!control) {
         // Refreshing the rows must not overwrite unapplied filter edits.
-        if (formRevision === submittedRevision && !editRefresh) {
-          if (sorting && !leavingSelection) updateSortInputs();
-          else {
-            syncFilters();
-            if (draftSearch !== null) pageForm.elements.q.value = draftSearch;
+        if (syncForm) {
+          syncFilters(edited);
+          if (!edited.has("q")) {
+            searchEdited = draftSearch !== null;
+            if (searchEdited) pageForm.elements.q.value = draftSearch;
           }
         }
+        if (!editRefresh && ![...edited].some(name => name.startsWith("sort"))) updateSortInputs();
         updateHeadings();
         updateListNav();
       }
@@ -1599,13 +1627,23 @@ async function visit(target, fromHistory = false, sourceForm = null) {
     hideLoading();
   }
 }
+window.addEventListener("beforeunload", event => {
+  // Leaving the document (unlike popstate) would also discard the in-memory draft.
+  if (dialog.open && dialog.querySelector("form[data-comment-issue] textarea")?.value) {
+    event.preventDefault();
+    event.returnValue = true;
+  }
+});
 window.addEventListener("pagehide", () => {
   viewRequest?.abort();
   activeList?.cancel();
 });
 window.addEventListener("popstate", () => {
   if (!me) return;
-  if (dialog.open) dialog.close();
+  if (dialog.open) {
+    rememberComment(dialog.querySelector("form:not([aria-busy])"));
+    dialog.close();
+  }
   if (document.activeElement?.matches(".inline-control")) document.activeElement.blur();
   const target = new URL(location.href);
   if (activeList && isListUrl(target)) activeList.restore();
@@ -2072,14 +2110,35 @@ async function route(action) {
     return;
   }
   if (key === "new") return issueEditor();
-  if (key === "comment")
-    return modal(
+  if (key === "comment") {
+    const id = String(issue.id);
+    if (postingComments.has(id)) return notice("Your comment is still being saved.");
+    const draft = commentDrafts.get(id);
+    const form = modal(
       "Comment",
-      area("body", "Text") +
-        (authorized() ? checkbox("visible", "Visible to guests when the issue is shared", true) : ""),
+      area("body", "Text", draft?.body) +
+        (authorized() ? checkbox("visible", "Visible to guests when the issue is shared", draft?.visible ?? true) : ""),
       "Add",
-      (d) => mutate("comment", { body: d.body, visible: !authorized() || !!d.visible }),
+      async (d) => {
+        postingComments.add(id);
+        try {
+          await mutate("comment", { body: d.body, visible: !authorized() || !!d.visible });
+        } catch (error) {
+          if (error.status === 409 && (!dialog.open || !form.isConnected)) {
+            // The next Comment dialog should use the revision the reader can now review.
+            await refreshIssue(issue.id).catch(notice);
+          }
+          throw error;
+        } finally {
+          postingComments.delete(id);
+        }
+      },
     );
+    form.dataset.commentIssue = id;
+    form.dataset.sourceId = issue.source_id;
+    commentDrafts.delete(id);
+    return form;
+  }
   if (key === "file")
     return modal(
       "Attach file",

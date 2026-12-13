@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import { parse as parseCsv } from "csv-parse/sync";
 
 export type Finding = {
@@ -8,6 +9,20 @@ export type Finding = {
   withdrawn: boolean;
 };
 type ReportFormat = "markdown" | "csv" | "json";
+
+export function decodeReport(bytes: Buffer): string {
+  if (!isUtf8(bytes)) {
+    let line = 1, start = 0;
+    while (start < bytes.length) {
+      const end = bytes.indexOf(10, start);
+      if (end < 0 || !isUtf8(bytes.subarray(start, end))) break;
+      start = end + 1;
+      line++;
+    }
+    throw new Error("Invalid UTF-8 on line " + line + ". Save the report as UTF-8 and try again.");
+  }
+  return bytes.toString("utf8");
+}
 
 export function reportFormat(filename: string): ReportFormat {
   if (/\.csv$/i.test(filename)) return "csv";
@@ -63,12 +78,30 @@ function checkFields(fields: string[]) {
       throw new Error("Unknown report field: " + field);
 }
 
+function parseJsonReport(text: string): unknown {
+  const records = JSON.parse(text);
+  // JSON.parse validates the syntax but retains only the last value of each key.
+  // Consume whole strings so quoted text inside a description cannot become a key.
+  const objects: Set<string>[] = [];
+  for (const [token, key, colon] of text.matchAll(/[{}]|("(?:[^"\\]|\\.)*")\s*(:)?/g)) {
+    if (token === "{") objects.push(new Set());
+    else if (token === "}") objects.pop();
+    else if (colon) {
+      const fields = objects.at(-1)!;
+      const name: string = JSON.parse(key);
+      if (fields.has(name)) throw new Error("Duplicate JSON field " + JSON.stringify(name));
+      fields.add(name);
+    }
+  }
+  return records;
+}
+
 export function parseReport(text: string, projectForPrefix: (prefix: string) => string | undefined,
   format: ReportFormat = "markdown"): Finding[] {
   text = text.replace(/^\uFEFF/, "");
   let records: unknown;
   if (format === "json") {
-    records = JSON.parse(text);
+    records = parseJsonReport(text);
   } else if (format === "csv") {
     records = parseCsv(text, {
       skip_empty_lines: true,

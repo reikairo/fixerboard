@@ -83,6 +83,8 @@ node agent/request.ts GET /api/people
 
 A conflicting claim returns HTTP 409 and identifies the existing assignee. The owner may assign or release work through the browser. Workflow changes and comments are recorded under the authenticated actor.
 
+When you use browser history to leave an issue, reopening **Comment** on that issue restores the draft and its guest visibility. If a save fails after you dismiss the form, the page shows the error and lets you recover the comment the same way. Review the latest issue before sending it again. Drafts stay in memory until you reload or leave the board. Cancel or Escape discards an unsent comment.
+
 ### Work with a selection
 
 Select issue checkboxes across pages and filters. Switching between **Show selected** and **Back to list** or removing a selected issue keeps unfinished search text in the input. Submit the search to apply it. The list and checkboxes work even if the browser cannot save filter preferences. **List IDs** displays the whole selection, one ID per line, with a copy button. **Select by IDs…** accepts these keys or numeric issue IDs, separated by whitespace, commas or semicolons. Replace the selection or add to it. The board opens the selected issues together. Matching issues are selected even when other keys fail. The result lists missing IDs, IDs without access and ambiguous IDs separately. If nothing matches, the previous selection stays intact. If a source key appears in multiple visible projects, **List IDs** supplies the unique numeric ID with a `#` prefix. Guests can use both directions within their shared project.
@@ -148,7 +150,7 @@ Create projects under **Projects**. A new database starts with an empty project 
 
 Both import commands read the prefix mappings from the initialized database selected by `DATABASE_URL` or `FIXERBOARD_LOCAL_DB`. A dry run reads the report without inserting issues. An unknown prefix aborts the whole import.
 
-The importer accepts UTF-8 CSV, JSON and Markdown. Use a `.csv` or `.json` filename for structured input. Each record requires `source_id`, `title` and `description`. The ID prefix determines the project. The optional boolean `withdrawn` defaults to false.
+The importer accepts UTF-8 CSV, JSON and Markdown. Use a `.csv` or `.json` filename for structured input. Each record requires `source_id`, `title` and `description`. The ID prefix determines the project. The optional boolean `withdrawn` defaults to false. Both dry runs and imports reject invalid UTF-8, duplicate CSV columns and repeated field names within a JSON object.
 
 Both commands reject titles longer than 500 UTF-16 code units and reject NUL characters or unpaired surrogates in titles and descriptions. You can still edit other fields on older issues without shortening their titles. **Edit** preserves line breaks in imported titles.
 

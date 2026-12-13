@@ -2,11 +2,30 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { PGlite } from "@electric-sql/pglite";
-import { parseReport, reportFormat } from "../src/catalog.ts";
+import { decodeReport, parseReport, reportFormat } from "../src/catalog.ts";
 
 const mapping = new Map([["ENG", "Example Engine"], ["WORK2", "Workbench"]]);
 const parse = (text) => parseReport(text, prefix => mapping.get(prefix));
 const report = "## ENG-001. First finding\n\nObserved result\n\n## WORK2-002. Second finding\n\nAnother observation";
+
+test("invalid UTF-8 fails before any replacement characters enter the report", () => {
+  const valid = "source_id,title,description\r\nENG-1,Café,Literal �\r\n";
+  assert.equal(decodeReport(Buffer.from(valid)), valid);
+  for (const suffix of [[233, 10], [226, 130]]) {
+    const bytes = Buffer.concat([Buffer.from(valid + "ENG-2,Caf"), Buffer.from(suffix)]);
+    assert.throws(() => decodeReport(bytes), /Invalid UTF-8 on line 3/);
+  }
+});
+
+test("JSON report fields must be unique within each object, even with escapes", () => {
+  const read = text => parseReport(text, prefix => mapping.get(prefix), "json");
+  const row = { source_id: "ENG-1", title: "One", description: '{"title": "value"}' };
+  assert.equal(read(JSON.stringify([row, { ...row, source_id: "ENG-2" }]))[0].description, row.description);
+  for (const key of ["title", "tit\\u006ce"]) {
+    const text = "[" + JSON.stringify(row).slice(0, -1) + ', "' + key + '" \n: "Two"}]';
+    assert.throws(() => read(text), /Duplicate JSON field "title"/);
+  }
+});
 
 test("duplicate or missing source identifiers abort parsing", () => {
   assert.throws(() => parse(report + "\n" + report), /Duplicate/);

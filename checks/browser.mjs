@@ -502,6 +502,13 @@ async function checkListPersistence(owner, origin, db) {
   await page.locator("#show-selected").click();
   await page.waitForURL(url => url.searchParams.get("q") === "STORE-2");
   await expect(query).toHaveValue("changed search");
+  await query.fill("");
+  await page.locator("#show-selected").click();
+  await page.waitForURL(/view=selected/);
+  await page.locator("#show-selected").click();
+  await page.waitForURL(url => url.searchParams.get("q") === "STORE-2");
+  await expect(query).toHaveValue("");
+  await expect(titles).toHaveText(["Second sample"]);
   await titles.click();
   await action("edit");
   await dialog.locator("[name=title]").fill("Second sample edited");
@@ -534,6 +541,79 @@ async function checkListPersistence(owner, origin, db) {
   await expect(dialog).toHaveCount(0);
   assert.equal((await read(first.id)).version, "");
   assert.equal((await read(second.id)).version, "v3");
+  await page.close();
+}
+
+async function checkInterruptedComment(owner, origin, db) {
+  const page = await owner.newPage();
+  const [issue] = await db.rows(`INSERT INTO tracker_issues(project,source_id,title,description,component)
+    VALUES ('Workbench','NOTE-1','Comment example','Details','Notes') RETURNING id,revision`);
+  const url = origin + "/?project=Workbench&component=Notes";
+  const endpoint = origin + "/api/issues/" + issue.id;
+  const dialog = page.getByRole("dialog");
+  const text = dialog.locator("[name=body]");
+  const visible = dialog.locator("[name=visible]");
+  const comment = () => page.locator('[data-action="comment"]').click();
+  const close = () => page.keyboard.press("Escape");
+  const note = "Private draft";
+  await page.goto(url);
+  await page.locator(".finding > a").click();
+  await comment();
+  await text.fill(note);
+  await visible.uncheck();
+  await page.goBack();
+  await expect(page.locator(".finding > a")).toHaveText("Comment example");
+  await page.goForward();
+  await comment();
+  await expect(text).toHaveValue(note);
+  await expect(visible).not.toBeChecked();
+
+  const release = Promise.withResolvers();
+  const started = page.waitForRequest(r => r.url() === endpoint && r.method() === "POST");
+  await page.route(endpoint, async route => {
+    await release.promise;
+    await route.continue();
+  }, { times: 1 });
+  try {
+    await dialog.locator("button.primary").click();
+    await started;
+    await close();
+    await page.locator('[data-action="edit"]').click();
+    await dialog.locator("[name=version]").fill("New draft");
+    const concurrent = await owner.request.post(endpoint, {
+      headers: { Origin: origin }, data: { revision: issue.revision, action: "comment", body: "Other tab" },
+    });
+    assert.equal(concurrent.status(), 200);
+  } finally {
+    release.resolve();
+  }
+  await expect(page.locator("#error")).toContainText("Comment on NOTE-1");
+  await expect(dialog.locator("[name=version]")).toHaveValue("New draft");
+  await expect(dialog.locator('[role="alert"]')).toBeEmpty();
+  await close();
+  await expect(page.locator("#error")).toContainText("recover your draft");
+  await expect(page.getByText("Other tab", { exact: true })).toBeVisible();
+  await comment();
+  await expect(text).toHaveValue(note);
+  await expect(visible).not.toBeChecked();
+  await dialog.locator("button.primary").click();
+  await expect(dialog).toHaveCount(0);
+  const { history } = await (await owner.request.get(endpoint)).json();
+  assert.deepEqual(history.filter(e => e.body === note).map(e => e.guest_visible), [false]);
+  await comment();
+  await expect(text).toHaveValue("");
+  await close();
+
+  await page.goto(url);
+  const component = page.locator("#filters [name=component]");
+  await page.locator("[data-inline=component] button").click();
+  await page.locator(".inline-control").fill("Other");
+  await page.locator(".inline-control").press("Enter");
+  await expect(page.locator(".finding")).toHaveCount(0);
+  await page.reload();
+  await expect(component).toHaveValue("Notes");
+  await expect(page).toHaveURL(url);
+  await expect(page.locator(".finding")).toHaveCount(0);
   await page.close();
 }
 
@@ -1293,6 +1373,30 @@ try {
   await expect(page.locator("#error")).toHaveText("Reset failed");
   await expect(versionCells).toHaveText(["v2"]);
   assert.equal(page.url(), requestedSearch);
+  // A sort can replace the pending Reset request before the form synchronizes.
+  for (const draft of ["", "typed while loading"]) {
+    const releaseReset = Promise.withResolvers();
+    const started = page.waitForRequest(request => resetQuery(new URL(request.url())));
+    await page.route(resetQuery, async route => {
+      await releaseReset.promise;
+      await route.continue();
+    }, { times: 1 });
+    try {
+      await reset.click();
+      await started;
+      if (draft) await searchInput.fill(draft);
+      await page.locator("button[data-sort=title]").click();
+      await expect(page).toHaveURL(origin + "/?sort=title");
+      await expect(projectPicker).toHaveValue("");
+      await expect(searchInput).toHaveValue(draft);
+      await expect(versionCells).toHaveCount(4);
+    } finally {
+      releaseReset.resolve();
+    }
+    await page.goBack();
+    await expect(searchInput).toHaveValue("Index sorting");
+    await expect(projectPicker).toHaveValue("Example Engine");
+  }
   await reset.click();
   await expect(projectPicker).toHaveValue("");
   await expect(searchInput).toHaveValue("");
@@ -2158,6 +2262,7 @@ try {
   await checkDraftAndImport(owner, origin, db);
   await checkDelayedSaves(owner, origin, db);
   await checkListPersistence(owner, origin, db);
+  await checkInterruptedComment(owner, origin, db);
   await page.getByRole("link", { name: "My issues" }).click();
   await expect(
     page.getByRole("link", { name: "Search skips the last result" }),
