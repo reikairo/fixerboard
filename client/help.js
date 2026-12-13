@@ -1,3 +1,121 @@
+// Keep the popover in the same DOM subtree as its trigger. The browser's
+// top layer lets it escape the scrollable table and removes it with the row.
+let typeHoverTimer;
+function closeTypeHint() {
+  clearTimeout(typeHoverTimer);
+  const tip = document.getElementById("type-hint");
+  if (tip) removeTypeHint(tip);
+}
+function removeTypeHint(tip) {
+  const field = tip.parentElement;
+  const info = field.querySelector(".type-info");
+  info.setAttribute("aria-expanded", "false");
+  info.removeAttribute("aria-describedby");
+  field.querySelector(".inline-value")?.removeAttribute("aria-describedby");
+  tip.remove();
+}
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape") closeTypeHint();
+});
+document.addEventListener("pointerdown", event => {
+  if (!event.target.closest(".type-info, .type-hint")) closeTypeHint();
+});
+document.addEventListener("scroll", event => {
+  if (event.target.id !== "type-hint") closeTypeHint();
+}, true);
+window.addEventListener("resize", closeTypeHint);
+
+function positionTypeHint(tip, field) {
+  // Leave the next row's type reachable when moving down the column.
+  const box = field.getBoundingClientRect();
+  const column = field.closest("td")?.getBoundingClientRect() ?? box;
+  const width = tip.offsetWidth;
+  const right = innerWidth - column.right;
+  const beside = Math.max(column.left, right) >= width + 14;
+  const above = box.top > innerHeight - box.bottom;
+  const left = beside ? (right >= width + 14 ? column.right + 6 : column.left - width - 6) : box.left;
+  const offset = beside
+    ? Math.max(8, above ? innerHeight - box.bottom : box.top)
+    : (above ? innerHeight - box.top : box.bottom) + 6;
+  tip.style.left = Math.max(8, Math.min(left, innerWidth - width - 8)) + "px";
+  tip.style[above ? "bottom" : "top"] = offset + "px";
+  tip.style.maxHeight = Math.max(64, innerHeight - offset - 8) + "px";
+}
+
+function bindTypeHints(root, issues) {
+  // Share one lazy request per project across the currently rendered rows.
+  const catalogs = new Map();
+  function definitions(project) {
+    let entry = catalogs.get(project);
+    if (!entry || Date.now() - entry.at > 30000) {
+      const rows = api("bug-types/dictionary?project=" + encodeURIComponent(project));
+      entry = { at: Date.now(), rows };
+      catalogs.set(project, entry);
+      rows.catch(() => catalogs.delete(project));
+    }
+    return entry.rows;
+  }
+  for (const field of root.querySelectorAll("[data-type-id]")) {
+    const issue = issues.get(field.dataset.typeId);
+    const label = field.firstElementChild;
+    const info = field.querySelector(".type-info");
+    info.setAttribute("aria-label", "Bug type definition for " + issue.source_id);
+    let leaveTimer;
+    async function show(pinned) {
+      if (!field.isConnected || !issue.bug_type || field.querySelector(".inline-editor")) return;
+      closeTypeHint();
+      const tip = document.createElement("span");
+      tip.id = tip.className = "type-hint";
+      tip.popover = "manual";
+      tip.setAttribute("role", "tooltip");
+      tip.textContent = "Loading definition…";
+      if (pinned) tip.dataset.pinned = "";
+      field.append(tip);
+      info.setAttribute("aria-expanded", "true");
+      info.setAttribute("aria-describedby", tip.id);
+      label.querySelector("button")?.setAttribute("aria-describedby", tip.id);
+      tip.showPopover();
+      positionTypeHint(tip, field);
+      try {
+        const rows = await definitions(issue.project);
+        if (!tip.isConnected) return;
+        const entry = rows.find(row => row.project === issue.project && row.bug_type === issue.bug_type);
+        tip.textContent = entry?.description || "No definition yet.";
+        if (entry?.distinction) {
+          const heading = document.createElement("strong");
+          heading.textContent = "How to distinguish";
+          tip.append(heading, entry.distinction);
+        }
+      } catch {
+        tip.textContent = "Could not load the definition. Try again.";
+      }
+    }
+    field.onpointerenter = event => {
+      clearTimeout(leaveTimer);
+      clearTimeout(typeHoverTimer);
+      if (event.pointerType !== "touch" && !field.querySelector(".type-hint"))
+        typeHoverTimer = setTimeout(() => show(false), 180);
+    };
+    field.onpointerleave = () => {
+      clearTimeout(typeHoverTimer);
+      const tip = field.querySelector(".type-hint:not([data-pinned])");
+      if (tip) leaveTimer = setTimeout(() => {
+        if (tip.isConnected && !field.matches(":focus-within")) removeTypeHint(tip);
+      }, 150);
+    };
+    field.addEventListener("focusin", event => {
+      if (event.target.matches(".inline-value:focus-visible")) show(false);
+    });
+    field.addEventListener("focusout", event => {
+      if (!field.contains(event.relatedTarget) && field.querySelector(".type-hint")) closeTypeHint();
+    });
+    info.onclick = () => {
+      if (field.querySelector("[data-pinned]")) closeTypeHint();
+      else show(true);
+    };
+  }
+}
+
 async function helpPage() {
   nav("help");
   const tabs = [["/help", "Bug types"], ["/help/people", "User guide"], ["/help/agents", "Agent guide"]];

@@ -1159,6 +1159,14 @@ function fieldDisplay(r, key) {
   return r[key] === "" || r[key] == null ? "—" : String(r[key]);
 }
 function issueValue(r, key) {
+  const value = issueField(r, key);
+  if (key !== "bug_type") return value;
+  return '<span class="type-value" data-type-id="' + esc(r.id) + '">' +
+    (canEditField(r, key) ? value : '<span>' + value + '</span>') +
+    '<button type="button" class="type-info" aria-expanded="false"' +
+    (r.bug_type ? "" : " hidden") + '>(?)</button></span>';
+}
+function issueField(r, key) {
   const description = key === "description";
   const display = description ? (renderMarkdown(r.description) || "—") : esc(fieldDisplay(r, key));
   if (!canEditField(r, key)) return display;
@@ -1180,6 +1188,7 @@ function fieldRequest(key, value) {
 }
 function bindFields(root, rows) {
   const issues = new Map(rows.map(r => [String(r.id), r]));
+  bindTypeHints(root, issues);
   for (const cell of root.querySelectorAll("[data-inline]")) {
     const r = issues.get(cell.dataset.issue);
     const key = cell.dataset.inline;
@@ -1220,6 +1229,7 @@ function saveIssueChange(r, data, path = "issues/" + r.id) {
   return request;
 }
 function editField(cell, button, r, key) {
+  closeTypeHint();
   const previous = String(r[key] ?? "");
   let choices;
   if (key === "severity") choices = levels.map((name, i) => [String(i), name]);
@@ -1254,6 +1264,7 @@ function editField(cell, button, r, key) {
     if (key === "description") button.innerHTML = renderMarkdown(r.description) || "—";
     else button.textContent = fieldDisplay(r, key);
     cell.replaceChildren(button);
+    if (key === "bug_type") cell.nextElementSibling.hidden = !r.bug_type;
   }
   input.onkeydown = event => {
     if (event.isComposing || saving) return;
