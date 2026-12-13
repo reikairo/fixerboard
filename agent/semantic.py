@@ -39,23 +39,49 @@ def model_request(path, route, payload):
         connection.close()
 
 
+def windows(path, text):
+    # The last token is the Qwen pooling token. Keep the original first
+    # window so existing embeddings can be retained during the upgrade.
+    if len(text.encode("utf-8")) < MAX_INPUT_TOKENS:
+        return [text]
+    tokens = model_request(path, "/tokenize", {"content": text, "add_special": True})["tokens"]
+    if len(tokens) <= MAX_INPUT_TOKENS:
+        return [text]
+    width = MAX_INPUT_TOKENS - 1
+    overlap = 64
+    content = tokens[:-1]
+    parts = []
+    for start in range(0, len(content), width - overlap):
+        parts.append(content[start:start + width] + tokens[-1:])
+        if start + width >= len(content):
+            break
+    return parts
+
+
+def embed(path, value):
+    result = model_request(path, "/v1/embeddings", {
+        "model": MODEL, "input": value, "encoding_format": "float",
+    })
+    vector = result["data"][0]["embedding"]
+    if result["model"] != MODEL or len(vector) != 2560:
+        raise ValueError("Unexpected model or embedding dimension")
+    return vector
+
+
 def encode(path, texts, query=False):
     vectors = []
     for text in texts:
-        value = QUERY_PREFIX + text if query else text
-        # Byte-level tokenization plus the final special token fits short inputs.
-        if len(value.encode("utf-8")) >= MAX_INPUT_TOKENS:
-            tokens = model_request(path, "/tokenize", {"content": value, "add_special": True})["tokens"]
-            if len(tokens) > MAX_INPUT_TOKENS:
-                value = tokens[:MAX_INPUT_TOKENS - 1] + tokens[-1:]
-        result = model_request(path, "/v1/embeddings", {
-            "model": MODEL, "input": value, "encoding_format": "float",
-        })
-        vector = result["data"][0]["embedding"]
-        if result["model"] != MODEL or len(vector) != 2560:
-            raise ValueError("Unexpected model or embedding dimension")
-        vectors.append(vector)
+        parts = windows(path, QUERY_PREFIX + text if query else text)
+        for value in (parts[:1] if query else parts):
+            vectors.append(embed(path, value))
     return vectors
+
+
+def index_item(path, doc):
+    parts = windows(path, doc["body"])
+    vectors = [None if i == 0 and doc.get("reuse") else embed(path, value)
+               for i, value in enumerate(parts)]
+    return dict(key=doc["key"], digest=doc["digest"], windows=vectors)
 
 
 def main():
@@ -73,8 +99,15 @@ def main():
     if args.action == "worker":
         for line in sys.stdin:
             job = json.loads(line)
-            vectors = encode(args.socket, job["texts"], query=job["query"])
-            print(json.dumps(vectors, allow_nan=False), flush=True)
+            if job["query"]:
+                result = encode(args.socket, [job["text"]], query=True)
+            else:
+                # One window per turn lets interactive queries run between them.
+                parts = windows(args.socket, job["text"])
+                i = job["part"]
+                result = [None if job["reuse"] and i == 0 else embed(args.socket, parts[i]),
+                          i + 1 < len(parts)]
+            print(json.dumps(result, allow_nan=False), flush=True)
         return
 
     local = subprocess.Popen(["node", ROOT / "local-search.ts"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) if args.offline else None
@@ -100,8 +133,7 @@ def main():
                 break
             for start in range(0, len(docs), 8):
                 group = docs[start:start+8]
-                embeddings = encode(args.socket, [doc["body"] for doc in group])
-                items = [dict(key=d["key"], digest=d["digest"], embedding=v) for d,v in zip(group,embeddings)]
+                items = [index_item(args.socket, doc) for doc in group]
                 total += request("save", {"model": MODEL, "items": items})["updated"]
             print(f"Indexed {total} fragments", file=sys.stderr, flush=True)
         if args.action == "search":

@@ -62,3 +62,31 @@ test("a pending computation is shared within scope and failures can be retried",
   await cache.get(viewer, "Term", timing());
   assert.equal(calls, 5);
 });
+
+test("cancelling a shared query only drops work after the last caller leaves", async () => {
+  const jobs = [];
+  const cache = queryCache(async (_, t, signal) => {
+    const job = Promise.withResolvers();
+    jobs.push({ ...job, signal });
+    signal.addEventListener("abort", () => job.reject(signal.reason), { once: true });
+    return job.promise;
+  });
+  const a = new AbortController(), b = new AbortController();
+  const first = cache.get(viewer, "shared", timing(), a.signal);
+  const second = cache.get(viewer, "shared", timing(), b.signal);
+  a.abort();
+  await assert.rejects(first, { name: "AbortError" });
+  assert.equal(jobs.length, 1);
+  assert.equal(jobs[0].signal.aborted, false);
+  jobs[0].resolve(embedding);
+  assert.equal(await second, embedding);
+  const c = new AbortController();
+  const abandoned = cache.get(viewer, "abandoned", timing(), c.signal);
+  c.abort();
+  await assert.rejects(abandoned, { name: "AbortError" });
+  assert(jobs[1].signal.aborted);
+  assert.equal(cache.info().pending, 0);
+  const retried = cache.get(viewer, "abandoned", timing());
+  jobs[2].resolve(embedding);
+  assert.equal(await retried, embedding);
+});

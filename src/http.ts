@@ -85,10 +85,15 @@ const staticAssets = new Map([
 export function server(db: Database, config: Config) {
   const stats = config.stats ?? statistics(db);
   const cache = config.encodeQuery ? queryCache(config.encodeQuery) : null;
-  function search(viewer: Viewer, params: URLSearchParams, ids?: number[]) {
-    if (!params.get("q")) return listIssues(db, viewer, params, ids);
+  function search(res: ServerResponse, viewer: Viewer, params: URLSearchParams, ids?: number[]) {
+    if (!params.get("q")?.trim()) return listIssues(db, viewer, params, ids);
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    res.once("close", cancel);
+    if (res.destroyed) cancel();
     return stats.search(params.get("mode") || "text", (q, t) =>
-      listIssues(q, viewer, params, ids, cache ? term => cache.get(viewer, term, t) : undefined), ids ? "selection" : "issues");
+      listIssues(q, viewer, params, ids, cache ? term => cache.get(viewer, term, t, controller.signal) : undefined),
+      ids ? "selection" : "issues", controller.signal).finally(() => res.off("close", cancel));
   }
   const agentOrigin = config.apiOrigin ?? config.origin;
   const auth = authService(db, config.origin, config.owner, config.bootstrap);
@@ -197,7 +202,7 @@ export function server(db: Database, config: Config) {
       if (get && (path === "/api/components" || path === "/api/bug-types"))
         return send(await listFieldValues(db, v, path === "/api/components" ? "component" : "bug_type", url.searchParams.get("group") === "project"));
       if (path === "/api/issues" && get)
-        return send(await search(v, url.searchParams));
+        return send(await search(res, v, url.searchParams));
       const match = /^\/api\/issues\/(\d+)$/.exec(path);
       if (match && get) return send(await detail(db, v, integer(match[1])));
       const file = /^\/api\/files\/(\d+)$/.exec(path);
@@ -226,7 +231,7 @@ export function server(db: Database, config: Config) {
       if (path === "/api/issues/selected" && post) {
         const { ids } = body(req, raw);
         check(Array.isArray(ids), "Expected selected issue IDs");
-        return send(await search(v, url.searchParams, ids.map((id: unknown) => integer(id))));
+        return send(await search(res, v, url.searchParams, ids.map((id: unknown) => integer(id))));
       }
       if (path === "/api/batch/preview" && post) {
         check(v.role !== "guest", "Read-only access", 403);
@@ -545,6 +550,7 @@ export function server(db: Database, config: Config) {
       }
       throw new RequestError(404, "Not found");
     } catch (e) {
+      if (res.destroyed) return;
       if (!(e instanceof RequestError))
         console.error("FixerBoard:", e instanceof Error ? e.name : "error");
       send(

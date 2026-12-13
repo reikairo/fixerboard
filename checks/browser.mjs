@@ -181,6 +181,20 @@ async function checkSelectionEdits(owner, origin) {
   await page.getByRole("link", { name: "Open iteration" }).click();
   await expect(page.getByRole("heading", { name: "Sprint 7" })).toBeVisible();
   await expect(page.locator(".finding")).toHaveCount(2);
+  const draft = page.locator("#filters [name=q]");
+  await draft.fill("unsent draft");
+  await page.locator("button[data-sort=title]").click();
+  await page.waitForURL(url => url.searchParams.get("sort") === "title");
+  await expect(draft).toHaveValue("unsent draft");
+  await draft.fill("    ");
+  await page.locator(".sorts summary").click();
+  await page.locator("#filters [name=iteration]").selectOption("");
+  await page.locator(".sorts button").click();
+  await page.waitForURL(url => url.pathname === "/" && !url.searchParams.has("iteration") && !url.searchParams.has("q"));
+  await expect(draft).toHaveValue("");
+  await page.goBack();
+  await expect(page.getByRole("heading", { name: "Sprint 7" })).toBeVisible();
+  await expect(page.locator(".finding")).toHaveCount(2);
 
   await page.goto(list);
   await page.locator("#show-selected").click();
@@ -653,7 +667,7 @@ try {
   await expect(coverage).toContainText("Semantic results may be incomplete");
   await expect(mode).toHaveValue("");
   for (let docs = await backlog(db); docs.length; docs = await backlog(db))
-    await saveVectors(db, docs.map(doc => ({ ...doc, embedding })));
+    await saveVectors(db, docs.map(doc => ({ ...doc, windows: [embedding] })));
   await expect(coverage).toBeHidden({ timeout: 12000 });
   const initialEncodes = encodes;
   for (const value of ["semantic", "combined"]) {

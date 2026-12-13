@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import postgres from "postgres";
+import { pruneVectors } from "./search.ts";
 
 export type Params = (string | number | boolean | null)[];
 export type Row = Record<string, any>;
@@ -70,5 +71,6 @@ export async function migrate(db: Database) {
       .map((s) => s.trim())
       .filter(Boolean))
       await q.rows(statement);
+    await pruneVectors(q);
   });
 }

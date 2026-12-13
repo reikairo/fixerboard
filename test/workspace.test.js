@@ -14,7 +14,7 @@ import {
   listFieldValues,
   resolveSelection,
 } from "../src/issues.ts";
-import { backlog, indexCoverage, saveVectors, similar } from "../src/search.ts";
+import { backlog, indexCoverage, model, pruneVectors, saveVectors, similar } from "../src/search.ts";
 import { signedMessage, authenticateMachine } from "../src/machine.ts";
 import { fetchSnapshot, attachSnapshot } from "../src/github.ts";
 
@@ -133,6 +133,45 @@ test("pgvector converts the query once for issue lists and similarity search", a
     [1], async () => embedding);
   await similar(query, project, "sample", embedding);
   assert.deepEqual(seen, ["rankedPage", "nearest"]);
+});
+
+test("long fragments keep the legacy first window until every window is ready", async () => {
+  const name = "Diagnostic logs";
+  await db.rows("INSERT INTO tracker_projects(name) VALUES($1)", [name]);
+  const { id } = await db.transaction(q => createIssue(q, one, {
+    project: name, title: "Log", description: "a".repeat(1200),
+  }));
+  const prefix = "i:" + id + ":";
+  const pending = async () => (await backlog(db)).filter(doc => doc.key.startsWith(prefix));
+  const [doc, tail] = await pending();
+  const first = [1, ...Array(2559).fill(0)], second = [0, 1, ...Array(2558).fill(0)];
+  assert.match(doc.digest, /^w2:/);
+  const before = await indexCoverage(db, owner);
+  await db.rows("INSERT INTO tracker_vectors VALUES($1,$2,md5($3),$4::text::real[])",
+    [doc.key, model, doc.body, "{" + first.join(",") + "}"]);
+  assert.deepEqual(await indexCoverage(db, owner), before);
+  assert.equal((await pending())[0].reuse, true);
+  assert.equal((await similar(db, name, "unknown", first))[0].id, String(id));
+  await assert.rejects(saveVectors(db, [{ ...doc, embedding: first }]), /token window/);
+  const upgrade = { ...doc, windows: [null, second] };
+  assert.equal((await saveVectors(db, [upgrade, { ...tail, windows: [first] }])).updated, 2);
+  assert.equal((await saveVectors(db, [upgrade])).updated, 0);
+  assert.deepEqual(await indexCoverage(db, owner), { ...before, indexed: before.indexed + 2 });
+  assert.deepEqual(await pending(), []);
+  const best = await similar(db, name, "unknown", second);
+  assert.equal(best.length, 1);
+  assert.equal(best[0].fragment, doc.body);
+  const keys = async () => (await db.rows(
+    "SELECT doc_key FROM tracker_vectors WHERE doc_key LIKE $1 ORDER BY doc_key", [prefix + "%"],
+  )).map(row => row.doc_key);
+  assert.deepEqual(await keys(), [doc.key, doc.key + "#1", tail.key]);
+  await act(one, id, "setField", { field: "description", value: "short" });
+  assert.equal((await saveVectors(db, [{ ...doc, windows: [first, second] }])).updated, 0);
+  assert.deepEqual(await similar(db, name, "unknown", second), []);
+  const [short] = await pending();
+  await saveVectors(db, [{ ...short, windows: [first] }]);
+  await pruneVectors(db);
+  assert.deepEqual(await keys(), [short.key]);
 });
 
 test("hybrid search includes closed issues and drops embeddings of superseded content", async () => {
@@ -814,8 +853,9 @@ test("plain issue browsing does not opt into search transactions", async () => {
     return stages.length % 2 ? [] : [{ total: 1 }];
   } };
   await listIssues(q, owner, new URLSearchParams("page=2"));
+  await listIssues(q, owner, new URLSearchParams("page=2&q=+++&mode=semantic"));
   await listIssues(q, owner, new URLSearchParams("page=2&q=sample"));
-  assert.deepEqual(stages, [undefined, undefined, "issuePage", "recount"]);
+  assert.deepEqual(stages, [undefined, undefined, undefined, undefined, "issuePage", "recount"]);
 });
 
 test("PostgreSQL restores JIT on the same connection after search success and failure",

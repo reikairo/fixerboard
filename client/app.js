@@ -745,7 +745,7 @@ function list({ params, key, result, catalog, components }) {
       if (next.length) query.set("sort", next.slice(0, 5).join(","));
       else query.delete("sort");
       query.delete("page");
-      navigateList(query, { path: pending?.path ?? location.pathname });
+      navigateList(query, { path: pending?.path ?? location.pathname, sorting: true });
     };
   }
   pageForm.onsubmit = (e) => {
@@ -764,8 +764,10 @@ function list({ params, key, result, catalog, components }) {
       "project_state",
       "assignee",
       "iteration",
-    ])
-      if (d.get(k)) p.set(k, d.get(k));
+    ]) {
+      const value = k === "q" ? d.get(k).trim() : d.get(k);
+      if (value) p.set(k, value);
+    }
     if (d.has("free")) p.set("free", "1");
     const sort = [
       ...new Set(
@@ -779,8 +781,11 @@ function list({ params, key, result, catalog, components }) {
       p.set("assignee", me.name);
     }
     const scopedIteration = /^\/iterations\/(\d+)$/.exec(location.pathname)?.[1];
-    if (scopedIteration) p.set("iteration", scopedIteration);
-    navigateList(p);
+    let path = location.pathname;
+    if (scopedIteration && pageForm.elements.iteration) {
+      path = p.has("iteration") ? "/iterations/" + p.get("iteration") : "/";
+    } else if (scopedIteration) p.set("iteration", scopedIteration);
+    navigateList(p, { path });
   };
   const table = app.querySelector(".table-wrap table");
   updateHeadings();
@@ -829,7 +834,7 @@ function list({ params, key, result, catalog, components }) {
     navigateList(query, { control });
   }
   let listDirty = false;
-  async function navigateList(query, { path = location.pathname, control, fromHistory = false, reset = false, editRefresh = false } = {}) {
+  async function navigateList(query, { path = location.pathname, control, fromHistory = false, reset = false, editRefresh = false, sorting = false } = {}) {
     const leavingSelection = shouldLeaveSelection(query);
     if (leavingSelection) {
       const previous = selectionReturnList();
@@ -883,7 +888,11 @@ function list({ params, key, result, catalog, components }) {
       listDirty = false;
       lastPage = Math.max(1, Math.ceil(next.total / 50));
       if (!control) {
-        if (formRevision === submittedRevision) syncFilters();
+        // Refreshing the rows must not overwrite unapplied filter edits.
+        if (formRevision === submittedRevision && !editRefresh) {
+          if (sorting && !leavingSelection) updateSortInputs();
+          else syncFilters();
+        }
         updateHeadings();
         updateListNav();
         if (reset) localStorage.removeItem(key);

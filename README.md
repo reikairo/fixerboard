@@ -113,7 +113,7 @@ Text search is available immediately. Semantic search runs **Qwen/Qwen3-Embeddin
 
 Use the official Q4_K_M GGUF from the [pinned Qwen release](https://huggingface.co/Qwen/Qwen3-Embedding-4B-GGUF/tree/f4602530db1d980e16da9d7d3a70294cf5c190be). The file is `Qwen3-Embedding-4B-Q4_K_M.gguf`, SHA-256 `2b0cf8f17b4c723c27303015383c27ec4bf2d8314bb677d05e920dd70bb0f16b`. Install it as `/opt/fixerboard/qwen/model.gguf` and unpack [llama.cpp b13121](https://github.com/ggml-org/llama.cpp/releases/tag/b13121) in `/opt/fixerboard/qwen/runtime`. The example in `deploy/fixerboard-embeddings.service` runs one CPU slot with two threads, last-token pooling and weight repacking disabled. The model alias and index key include the quantization (`Qwen/Qwen3-Embedding-4B-Q4_K_M`). The service account owns the private Unix socket. Install and start this unit before enabling browser semantic search.
 
-Set `FIXERBOARD_EMBEDDING_SOCKET=/run/fixerboard-embeddings/model.sock` in the FixerBoard service environment and restart the application. It uses system Python 3 (or `FIXERBOARD_PYTHON`) with only the standard library. Leave the socket unset for text-only installations. The app checks for new or edited fragments every minute. On upgrade it retires old model vectors and shows index coverage until all current fragments are ready. Guest counts and results include only shared content in their project.
+Set `FIXERBOARD_EMBEDDING_SOCKET=/run/fixerboard-embeddings/model.sock` in the FixerBoard service environment and restart the application. It uses system Python 3 (or `FIXERBOARD_PYTHON`) with only the standard library. Leave the socket unset for text-only installations. The app checks for new or edited fragments every minute and removes obsolete vectors. Each fragment is checked with the model tokenizer if it could exceed the context window. Longer fragments use overlapping windows of 510 content tokens with a 64-token overlap. Coverage counts a fragment once all its windows have been saved. During upgrades, the original first window remains searchable while any missing windows are computed. Update the indexing client along with the server. On upgrade it retires old model vectors and shows index coverage until all current fragments are ready. Guest counts and results include only shared content in their project.
 
 For a trusted indexing machine, point the same environment variable at its local llama-server socket. Use the same model, alias, normalization, pooling and context settings as the service.
 
@@ -138,7 +138,7 @@ The API returns up to 50 `traces.items` in descending duration order. Add `&offs
 
 Minute aggregates and traces persist in PostgreSQL for 30 days. Reports include the current minute. They contain no search text, vectors, account names or issue contents. Percentiles use a merged histogram with up to 5% bucket rounding above 20 ms. The index estimate uses fragments saved in the last 15 minutes. Host CPU and memory are system-wide. Model disk reads use Linux cgroup v2 counters for `fixerboard-embeddings.service` or the single service process's `read_bytes` counter when I/O accounting is off. Missing counters appear as a dash.
 
-The server keeps the 256 most recently used query embeddings in memory with no time limit. Identical concurrent requests share one calculation. Cache keys distinguish the model, exact trimmed text and viewer scope (guests share a scope within their project). A restart clears the cache. Every search reruns the database query with the caller's current access and filters.
+The server keeps the 256 most recently used query embeddings in memory with no time limit. Identical concurrent requests share one calculation. Queued work is cancelled when its last caller disconnects. A calculation already sent to the worker can finish. Cache keys distinguish the model, exact trimmed text and viewer scope (guests share a scope within their project). A restart clears the cache. Every search reruns the database query with the caller's current access and filters.
 
 ## Import and verification
 
@@ -186,11 +186,13 @@ npm run import -- /path/to/report.csv
 npm ci
 npm run check
 npm test
+python3 -B -m unittest checks.semantic_test
+node checks/semantic-worker.mjs
 npx playwright install chromium
 npm run test:browser
 ```
 
-The browser test registers a virtual passkey and exercises the owner and guest flows in a disposable database. To test the production driver, set FIXERBOARD_TEST_DATABASE_URL to a dedicated **empty test database** before running the workspace tests. The suite creates fixtures there.
+The semantic checks use synthetic tokens and a local Unix socket. They require Python 3 and no model weights. The browser test registers a virtual passkey and exercises the owner and guest flows in a disposable database. To test the production driver, set FIXERBOARD_TEST_DATABASE_URL to a dedicated **empty test database** before running the workspace tests. The suite creates fixtures there.
 
 [MIT License](LICENSE)
 

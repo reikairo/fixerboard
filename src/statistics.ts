@@ -103,12 +103,15 @@ export function statistics(db: Query, now = Date.now) {
   function activity(): Activity {
     return sample().activity ??= { searches: {}, indexed: 0, indexErrors: 0 };
   }
-  async function search<T>(mode: string, run: (q: Query, t: Timing) => Promise<T>, source: Source = "issues") {
+  async function search<T>(mode: string, run: (q: Query, t: Timing) => Promise<T>, source: Source = "issues", signal?: AbortSignal) {
     const { q, t, finish } = recording(db);
     let failed = false;
     try { return await run(q, t); }
     catch (error) { failed = true; throw error; }
     finally {
+      if (!signal?.aborted) record();
+    }
+    function record() {
       const at = now();
       const key = modes.includes(mode as Mode) ? mode as Mode : "text";
       const row = sample(Math.floor(at / 60000));

@@ -126,7 +126,7 @@ export async function listIssues(q: Query, v: Viewer, input: URLSearchParams, id
     where.push("assignee IS NULL", "status='open'", "NOT withdrawn");
   if (input.has("severity") && input.get("severity") !== "")
     where.push("severity=" + bind(integer(input.get("severity"), 3, 0)));
-  const term = input.get("q");
+  const term = input.get("q")?.trim();
   const mode = input.get("mode") || "text";
   check(["text", "semantic", "combined"].includes(mode), "Unknown search mode");
   const ranked = Boolean(term && mode !== "text");
