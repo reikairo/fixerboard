@@ -423,17 +423,15 @@ async function load() {
   selection = new Map(saved(selections(), []).map(entry => Array.isArray(entry) ? entry : [entry, null]));
   if (location.pathname === "/statistics") return me.role === "owner" ? statisticsPage() : location.replace("/");
   nav();
+  const view = new URLSearchParams(location.search).get("view");
+  if (location.pathname === "/" && view === "projects")
+    return me.role === "owner" ? refreshProjects() : location.replace("/");
   projects = await api("projects");
   if (authorized()) iterations = await api("iterations");
   const path = location.pathname;
 
   if (path === "/access") return me.role === "owner" ? access() : location.replace("/");
-  const view = new URLSearchParams(location.search).get("view");
   if (view === "team") return authorized() ? team() : location.replace("/");
-  if (path === "/" && view === "projects") {
-    if (me.role === "owner") return projectList();
-    return location.replace("/");
-  }
   return visit(new URL(location.href), true);
 }
 const sortFields = {
@@ -1931,24 +1929,27 @@ async function access() {
 let projectRequest = 0;
 async function refreshProjects() {
   const request = ++projectRequest;
-  const updated = await api("projects");
+  const updated = await api("projects?issuePrefixes=1");
   if (request !== projectRequest) return;
   projects = updated;
   projectList();
 }
 function projectList() {
   nav("projects");
-  const rows = projects.map(p =>
-    "<tr><td>" + esc(p.name) + "</td><td>" + esc(p.prefixes?.join(", ") || "—") + "</td></tr>",
-  ).join("");
+  const rows = projects.map(p => {
+    const counts = p.issuePrefixes.map(({ prefix, count }) => prefix + " (" + count + ")");
+    return "<tr><td>" + esc(p.name) + "</td><td>" + esc(p.prefixes.join(", ") || "—") +
+      "</td><td>" + esc(counts.join(", ") || "—") + "</td></tr>";
+  }).join("");
   app.innerHTML =
     '<div class="actions">' +
     btn("Add project", "project") +
-    (projects.length ? btn("Add report prefix", "projectPrefix") : "") +
-    '</div><div class="table-wrap"><table aria-label="Projects"><thead><tr>' +
-    '<th scope="col">Project</th><th scope="col">Report prefixes</th></tr></thead><tbody>' +
-    (rows || '<tr><td colspan="2">No projects yet.</td></tr>') +
-    "</tbody></table></div>";
+    (projects.length ? btn("Add import prefix", "projectPrefix") : "") +
+    '</div><div class="table-wrap"><table class="projects" aria-label="Projects"><thead><tr>' +
+    '<th scope="col">Project</th><th scope="col">Import prefixes</th><th scope="col">Issue ID prefixes</th></tr></thead><tbody>' +
+    (rows || '<tr><td colspan="3">No projects yet.</td></tr>') +
+    "</tbody></table></div>" +
+    "<p>Import prefixes route reports to projects. Issues created on the board use FB across all projects. Counts include withdrawn issues.</p>";
 }
 async function mutateIssue(issue, action, params = {}) {
   const id = issue.id;
@@ -2318,9 +2319,9 @@ async function route(action) {
   if (key === "project" || key === "projectPrefix") {
     const existing = key === "projectPrefix";
     return modal(
-      existing ? "Add report prefix" : "New project",
+      existing ? "Add import prefix" : "New project",
       (existing ? select("name", "Project", projectOptions()) : field("name", "Name", "", "required")) +
-        field("prefix", existing ? "Report prefix" : "Report prefix (optional)", "", existing ? "required" : ""),
+        field("prefix", existing ? "Import prefix" : "Import prefix (optional)", "", existing ? "required" : ""),
       existing ? "Add" : "Create",
       async (d) => {
         await api("projects", d);

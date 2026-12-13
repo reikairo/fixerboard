@@ -714,6 +714,8 @@ th .column-sort:only-child {
     overflow-wrap: break-word;
   }
 }
+.projects th { white-space: normal; }
+.table-wrap table.projects td { overflow-wrap: anywhere; }
 .issue-table {
   /* Reserve room for the title and checkbox before sharing space among the other fields. */
   --field-space: max(0px, calc(100cqw - 18rem));

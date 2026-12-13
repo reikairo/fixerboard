@@ -398,7 +398,7 @@ async function checkDelayedSaves(owner, origin, db) {
   await page.goto(origin + "/?view=projects");
   await action("project");
   await dialog.locator("[name=name]").fill("Delayed project");
-  await delayed("projects", async () => {
+  await delayed("projects?issuePrefixes=1", async () => {
     await action("project");
     await dialog.locator("[name=name]").fill("Keep this project");
   });
@@ -546,6 +546,13 @@ async function checkDraftAndImport(owner, origin, db) {
   ]), () => project, "json");
   await db.rows(await readFile(new URL("../src/import-findings.sql", import.meta.url), "utf8"), [JSON.stringify(entries)]);
   const [original] = await db.rows("SELECT id,revision FROM tracker_issues WHERE source_id='WORK2-47'");
+  await page.goto(origin + "/?view=projects");
+  const cells = page.getByRole("row").filter({ hasText: project }).getByRole("cell");
+  // The pager fixtures also have IDs, even though PAGE is not an import mapping.
+  await expect(cells).toHaveText([project, "WORK2", "FB (3), PAGE (101), WORK2 (1)"]);
+  await page.setViewportSize({ width: 390, height: 800 });
+  await expect(cells.last()).toBeInViewport({ ratio: 1 });
+  await page.setViewportSize({ width: 1440, height: 940 });
   const endpoint = origin + "/api/issues/" + original.id;
   const detail = async () => (await owner.request.get(endpoint)).json();
   await page.goto(origin + "/issues/" + original.id);
@@ -856,29 +863,29 @@ try {
   await page.getByRole("link", { name: "Projects", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Projects", exact: true })).toBeVisible();
   const projectTable = page.getByRole("table", { name: "Projects" });
-  await expect(projectTable.getByRole("columnheader")).toHaveText(["Project", "Report prefixes"]);
+  await expect(projectTable.getByRole("columnheader")).toHaveText(["Project", "Import prefixes", "Issue ID prefixes"]);
   await expect(projectTable.getByRole("cell")).toHaveText(["No projects yet."]);
   await page.getByRole("button", { name: "Add project" }).click();
   await page.getByLabel("Name", { exact: true }).fill("Example Engine");
-  await page.getByLabel("Report prefix (optional)").fill("eng");
+  await page.getByLabel("Import prefix (optional)").fill("eng");
   await page.getByRole("button", { name: "Create", exact: true }).click();
-  await expect(projectTable.getByRole("row").filter({ hasText: "Example Engine" }).getByRole("cell")).toHaveText(["Example Engine", "ENG"]);
+  await expect(projectTable.getByRole("row").filter({ hasText: "Example Engine" }).getByRole("cell")).toHaveText(["Example Engine", "ENG", "—"]);
   await owner.request.post(origin + "/api/projects", { headers: { Origin: origin }, data: { name: "Workbench" } });
   await owner.request.post(origin + "/api/projects", { headers: { Origin: origin }, data: { name: "Example Engine", prefix: "LIB" } });
   await page.reload();
   const workbenchCells = projectTable.getByRole("row").filter({ hasText: "Workbench" }).getByRole("cell");
-  await expect(workbenchCells).toHaveText(["Workbench", "—"]);
+  await expect(workbenchCells).toHaveText(["Workbench", "—", "—"]);
   await page.setViewportSize({ width: 390, height: 800 });
   await expect(projectTable.getByRole("cell", { name: "ENG, LIB" })).toBeInViewport();
   await page.setViewportSize({ width: 1440, height: 940 });
-  await page.getByRole("button", { name: "Add report prefix" }).click();
+  await page.getByRole("button", { name: "Add import prefix" }).click();
   await page.locator("dialog").getByLabel("Project", { exact: true }).selectOption("Workbench");
-  await page.getByLabel("Report prefix", { exact: true }).fill("ENG");
+  await page.getByLabel("Import prefix", { exact: true }).fill("ENG");
   await page.getByRole("button", { name: "Add", exact: true }).click();
   await expect(page.locator('dialog [role="alert"]')).toContainText("belongs to another project");
-  await page.getByLabel("Report prefix", { exact: true }).fill("WORK2");
+  await page.getByLabel("Import prefix", { exact: true }).fill("WORK2");
   await page.getByRole("button", { name: "Add", exact: true }).click();
-  await expect(workbenchCells).toHaveText(["Workbench", "WORK2"]);
+  await expect(workbenchCells).toHaveText(["Workbench", "WORK2", "—"]);
   await page.getByRole("link", { name: "Issues", exact: true }).click();
   const seed = await owner.request.post(origin + "/api/issues", {
     headers: { Origin: origin },
@@ -1930,7 +1937,7 @@ try {
     403,
   );
   assert.deepEqual(
-    await (await external.request.get(origin + "/api/projects")).json(),
+    await (await external.request.get(origin + "/api/projects?issuePrefixes=1")).json(),
     [{ name: "Example Engine" }],
   );
   assert.equal(

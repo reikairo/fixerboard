@@ -10,6 +10,7 @@ import {
   batch,
   detail,
   listIssues,
+  listProjects,
   previewBatch,
   listFieldValues,
   resolveSelection,
@@ -1035,6 +1036,26 @@ test("attachments and snapshot visibility check and return the locked revision",
   assert.equal(hidden.revision, uploaded.revision + 1);
   assert.equal(after.issue.revision, hidden.revision);
   assert.equal(after.snapshots[0].guest_visible, false);
+});
+
+test("project import settings stay separate from per-project issue ID counts", async () => {
+  const name = "Prefix example";
+  await db.rows("INSERT INTO tracker_projects(name) VALUES($1)", [name]);
+  await db.rows("INSERT INTO tracker_report_prefixes(prefix,project) VALUES('EX',$1),('NEXT',$1)", [name]);
+  const find = async (viewer, counts) =>
+    (await listProjects(db, viewer, counts)).find(row => row.name === name);
+  const catalog = { name, prefixes: ["EX", "NEXT"] };
+  assert.deepEqual(await find(owner, true), { ...catalog, issuePrefixes: [] });
+  await create("Local issue", name);
+  await db.rows(`INSERT INTO tracker_issues(project,source_id,title,description,withdrawn)
+    VALUES ($1,'EX-1','One','Details',false),($1,'EX-2','Two','Details',true),
+           ($1,'OLD-3','Legacy','Details',false)`, [name]);
+  assert.deepEqual(await find(owner, true), { ...catalog, issuePrefixes: [
+    { prefix: "EX", count: 2 }, { prefix: "FB", count: 1 }, { prefix: "OLD", count: 1 },
+  ] });
+  assert.deepEqual(await find(owner, false), catalog);
+  assert.deepEqual(await find(one, true), catalog);
+  assert.deepEqual(await listProjects(db, guest, true), [{ name: project }]);
 });
 
 test("plain issue browsing does not opt into search transactions", async () => {

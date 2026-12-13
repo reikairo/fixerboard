@@ -142,7 +142,9 @@ The server keeps the 256 most recently used query embeddings in memory with no t
 
 ## Import and verification
 
-Create projects under **Projects**. A new database starts with an empty project list. Give the project a report prefix when creating it, or choose **Add report prefix** later. For example, assign `ENG` to Example Engine and `WORK2` to Workbench. Each prefix belongs to one project. Existing installations recover unambiguous prefixes from imported issue IDs. FixerBoard reserves `FB` for issues created on the board.
+Create projects under **Projects**. A new database starts with an empty project list. Give the project an import prefix when creating it, or choose **Add import prefix** later. **Import prefixes** determine which project receives a report. Each import prefix belongs to one project. Existing installations recover unambiguous prefixes from imported issue IDs.
+
+**Issue ID prefixes** shows how many issues in each project use each prefix, including withdrawn issues. For example, a project with the import prefix `ENG` might show `ENG (12), FB (3)`. FixerBoard assigns `FB` to issues created on the board across all projects. This prefix is reserved and cannot be registered for imports.
 
 Both import commands read the prefix mappings from the initialized database selected by `DATABASE_URL` or `FIXERBOARD_LOCAL_DB`. A dry run reads the report without inserting issues. An unknown prefix aborts the whole import.
 

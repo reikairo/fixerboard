@@ -16,6 +16,7 @@ import {
   detail,
   lockIssue,
   listIssues,
+  listProjects,
   resolveSelection,
   listFieldValues,
 } from "./issues.ts";
@@ -194,11 +195,7 @@ export function server(db: Database, config: Config) {
       if (path === "/api/me" && get) return send(config.encodeQuery ? { ...v, semanticSearch: true } : v);
       if (path === "/api/search/coverage" && get && config.encodeQuery) return send(await indexCoverage(db, v));
       if (path === "/api/projects" && get)
-        return send(
-          projectScoped(v)
-            ? [{ name: v.project }]
-            : await db.rows("SELECT name, ARRAY(SELECT prefix FROM tracker_report_prefixes WHERE project=name ORDER BY prefix) AS prefixes FROM tracker_projects ORDER BY name"),
-        );
+        return send(await listProjects(db, v, url.searchParams.get("issuePrefixes") === "1"));
       if (get && (path === "/api/components" || path === "/api/bug-types"))
         return send(await listFieldValues(db, v, path === "/api/components" ? "component" : "bug_type", url.searchParams.get("group") === "project"));
       if (path === "/api/issues" && get)
@@ -415,13 +412,13 @@ export function server(db: Database, config: Config) {
         const name = str(d.name, 120);
         const prefix = str(d.prefix ?? "", 120, false).toUpperCase();
         check(!prefix || (/^[A-Z][A-Z0-9]*$/.test(prefix) && prefix !== "FB"),
-          "Use a report prefix starting with a letter, followed by letters or digits. FB is reserved.");
+          "Use an import prefix starting with a letter, followed by letters or digits. FB is reserved.");
         await db.transaction(async (q) => {
           await q.rows("INSERT INTO tracker_projects(name) VALUES($1) ON CONFLICT DO NOTHING", [name]);
           if (prefix) {
             await q.rows("INSERT INTO tracker_report_prefixes(prefix, project) VALUES($1,$2) ON CONFLICT DO NOTHING", [prefix, name]);
             const [mapping] = await q.rows("SELECT project FROM tracker_report_prefixes WHERE prefix=$1", [prefix]);
-            check(mapping?.project === name, "This report prefix belongs to another project", 409);
+            check(mapping?.project === name, "This import prefix belongs to another project", 409);
           }
         });
         return send({ ok: true });

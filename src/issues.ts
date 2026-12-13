@@ -40,6 +40,20 @@ export async function event(
   );
   return row.id;
 }
+export async function listProjects(q: Query, v: Viewer, includeIssuePrefixes: boolean) {
+  if (projectScoped(v)) return [{ name: v.project }];
+  // Project pickers only need the catalog. Count existing IDs on the owner's
+  // Projects page, independently of the prefixes configured for future imports.
+  const counts = includeIssuePrefixes && v.role === "owner" ? `,
+    (SELECT coalesce(json_agg(c ORDER BY c.prefix), '[]'::json) FROM (
+       SELECT split_part(source_id, '-', 1) AS prefix, count(*) AS count
+       FROM tracker_issues WHERE project=p.name GROUP BY 1
+     ) c) AS "issuePrefixes"` : "";
+  return q.rows(`SELECT p.name,
+    ARRAY(SELECT prefix FROM tracker_report_prefixes WHERE project=p.name ORDER BY prefix) AS prefixes
+    ${counts} FROM tracker_projects p ORDER BY p.name`);
+}
+
 export async function listFieldValues(q: Query, v: Viewer, field: "component" | "bug_type", byProject: boolean) {
   const guest = projectScoped(v);
   const columns = byProject ? field + ", project" : field;
