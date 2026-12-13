@@ -5,6 +5,7 @@ import {
 } from "node:http";
 import { readFile } from "node:fs/promises";
 import { authService, cookie } from "./auth.ts";
+import { bugTypeDictionary, saveBugType } from "./bug-types.ts";
 import { statistics, type Statistics } from "./statistics.ts";
 import { queryCache, type EncodeQuery } from "./query-cache.ts";
 import { type Database, type Row } from "./db.ts";
@@ -136,7 +137,7 @@ export function server(db: Database, config: Config) {
       if (!agentOnly && get) {
         const staticAsset = staticAssets.get(path);
         const shell =
-          ["/", "/access", "/share", "/invite", "/statistics"].includes(path) ||
+          ["/", "/access", "/share", "/invite", "/statistics", "/help", "/help/people", "/help/agents"].includes(path) ||
           /^\/(issues|iterations)\/\d+$/.test(path);
         const asset = staticAsset ?? (shell ? htmlAsset : undefined);
         if (asset) {
@@ -193,6 +194,12 @@ export function server(db: Database, config: Config) {
           integer(url.searchParams.get("offset") ?? 0, 2147483647, 0), url.searchParams.get("snapshot")), cache: cache?.info() ?? null });
       }
       if (path === "/api/me" && get) return send(config.encodeQuery ? { ...v, semanticSearch: true } : v);
+      if (get && (path === "/api/help/people" || path === "/api/help/agents")) {
+        const file = path === "/api/help/people" ? "people.md" : "agents.md";
+        return send({ markdown: await readFile(new URL("../docs/" + file, import.meta.url), "utf8") });
+      }
+      if (get && path === "/api/bug-types/dictionary")
+        return send(await bugTypeDictionary(db, v, url.searchParams.get("project")));
       if (path === "/api/search/coverage" && get && config.encodeQuery) return send(await indexCoverage(db, v));
       if (path === "/api/projects" && get)
         return send(await listProjects(db, v, url.searchParams.get("issuePrefixes") === "1"));
@@ -287,6 +294,8 @@ export function server(db: Database, config: Config) {
       }
       check(post, "Not found", 404);
       const d = body(req, raw);
+      if (path === "/api/bug-types/dictionary")
+        return send(await saveBugType(db, member, d));
       if (path === "/api/embeddings" && agentOnly) {
         check(d.model === model, "Embedding model does not match");
         const result = await db.transaction((q) => saveVectors(q, d.items)).catch(error => {

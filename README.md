@@ -2,6 +2,19 @@
 
 A private issue tracker for people and agents. The browser opens a sortable table with expandable descriptions. Each issue also has a permanent URL, history, comments, attachments, assignee and iteration. Select rows across pages to plan an iteration or assign a batch. Claiming a task is atomic. Deferring it keeps its assignee and a note explaining where to resume. The team view lists active and deferred work by person.
 
+## Help
+
+Open **Help** to browse bug types, read the [user guide](docs/people.md)
+or follow the [agent guide](docs/agents.md). Deploy the `docs/` directory
+alongside `src/` and `public/`. Signed clients can read the same guides at
+`GET /api/help/people` and `GET /api/help/agents`.
+
+The dictionary combines labels already used on issues with per-project
+definitions in PostgreSQL. Owners and agents can add and revise entries via
+`POST /api/bug-types/dictionary`. Guests and maintainers see definitions
+only for types on issues they can read. Keep examples suitable for that
+audience. The original `GET /api/bug-types` still returns suggestions.
+
 ## Run locally
 
 With Node.js 24 or later and OpenSSL installed, run these commands from the checkout. The local setup uses embedded PostgreSQL (PGlite) and stores the board and its owner setup code outside the checkout.

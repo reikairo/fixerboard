@@ -22,6 +22,20 @@ ALTER TABLE tracker_issues ADD COLUMN IF NOT EXISTS assignee text;
 ALTER TABLE tracker_issues ADD COLUMN IF NOT EXISTS next_step text NOT NULL DEFAULT '';
 ALTER TABLE tracker_issues ADD COLUMN IF NOT EXISTS component text NOT NULL DEFAULT '';
 ALTER TABLE tracker_issues ADD COLUMN IF NOT EXISTS bug_type text NOT NULL DEFAULT '';
+CREATE TABLE IF NOT EXISTS tracker_bug_types (
+  project text NOT NULL REFERENCES tracker_projects(name),
+  bug_type text NOT NULL CHECK (length(bug_type) BETWEEN 1 AND 120),
+  code text NOT NULL DEFAULT '',
+  category text NOT NULL DEFAULT '',
+  description text NOT NULL,
+  example text NOT NULL DEFAULT '',
+  distinction text NOT NULL DEFAULT '',
+  revision integer NOT NULL DEFAULT 1,
+  updated_by text NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY(project, bug_type)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS tracker_bug_type_code ON tracker_bug_types(project, lower(code)) WHERE code <> '';
 ALTER TABLE tracker_issues ADD COLUMN IF NOT EXISTS severity integer NOT NULL DEFAULT 0 CHECK (severity BETWEEN 0 AND 3);
 ALTER TABLE tracker_issues ADD COLUMN IF NOT EXISTS version text NOT NULL DEFAULT '';
 ALTER TABLE tracker_issues ADD COLUMN IF NOT EXISTS guest_visible boolean NOT NULL DEFAULT false;

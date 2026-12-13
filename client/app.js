@@ -350,6 +350,7 @@ function nav(active = "", listTitle = "", total) {
     );
   }
   if (me.role === "owner") sections.push(["projects", "/?view=projects", "Projects"], ["statistics", "/statistics", "Statistics"], ["access", "/access", "Access"]);
+  sections.push(["help", "/help", "Help"]);
 
   navBar.innerHTML = sections
     .map(([key, href, label]) => {
@@ -446,6 +447,7 @@ async function load() {
   // Older tabs stored only IDs. Require review before writing unseen rows.
   selection = new Map(saved(selections(), []).map(entry => Array.isArray(entry) ? entry : [entry, null]));
   if (location.pathname === "/statistics") return me.role === "owner" ? statisticsPage() : location.replace("/");
+  if (location.pathname === "/help" || location.pathname.startsWith("/help/")) return helpPage();
   nav();
   const view = new URLSearchParams(location.search).get("view");
   if (location.pathname === "/" && view === "projects")
@@ -1818,6 +1820,8 @@ function renderIssue(data) {
     (internal ? editable("assignee") + kv("Next step", r.next_step) + editable("iteration_id") : "") +
     (me.role === "owner" ? editable("guest_visible") : "") +
     "</dl>" +
+    '<p><a href="/help?' + esc(new URLSearchParams({ project: r.project, q: r.bug_type || "" })) +
+    '" target="_blank" rel="noopener">Bug type reference ↗</a></p>' +
     (internal && r.iteration_id ? '<a href="/iterations/' + esc(r.iteration_id) + '">Open iteration</a>' : "") +
     "</aside></div>";
   bindFields(app, [r]);

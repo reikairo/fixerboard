@@ -59,7 +59,9 @@ export async function listFieldValues(q: Query, v: Viewer, field: "component" | 
   const columns = byProject ? field + ", project" : field;
   const rows = await q.rows(
     "SELECT DISTINCT " + columns + " FROM tracker_issues WHERE " + field + " <> ''" +
-      (guest ? " AND project=$1 AND guest_visible" : "") + " ORDER BY " + columns,
+      (guest ? " AND project=$1 AND guest_visible" : "") +
+      (field === "bug_type" && !guest ? " UNION SELECT " + columns + " FROM tracker_bug_types" : "") +
+      " ORDER BY " + columns,
     guest ? [v.project] : [],
   );
   return byProject ? rows : rows.map((row) => row[field]);

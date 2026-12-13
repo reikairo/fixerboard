@@ -9,6 +9,73 @@ import { chromium, expect } from "@playwright/test";
 import { openDatabase, migrate } from "../src/db.ts";
 import { server } from "../src/http.ts";
 
+async function checkHelp(owner, origin, apiOrigin, pair) {
+  const page = await owner.newPage();
+  await page.goto(origin + "/");
+  await page.getByRole("link", {name:"Help",exact:true}).click();
+  const topics = page.getByRole("navigation", { name: "Help topics" });
+  await page.getByLabel("Needs definition").check();
+  const card = page.locator(".type-list article").filter({ hasText: "Incorrect result" });
+  await card.getByRole("button", { name: "Define" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Reference code").fill("R1");
+  await dialog.getByLabel("Group").fill("Results");
+  await dialog.getByLabel("Definition").fill("The result differs from the expected output.");
+  await dialog.getByLabel("Example").fill("<b>wrong count</b>");
+  await dialog.getByRole("button", {name:"Save"}).click();
+  await expect(card).toContainText("<b>wrong count</b>");
+  await expect(card.locator("b")).toHaveCount(0);
+  await page.getByLabel("Search bug types").fill("R1");
+  await page.getByRole("combobox", {name:"Group",exact:true}).selectOption("Results");
+  const project = await card.locator(".row span").innerText();
+  const name = project.split(" · ")[0];
+  async function signedRequest(path, value) {
+    const body = value ? JSON.stringify(value) : "";
+    const method = value ? "POST" : "GET";
+    const time = String(Math.floor(Date.now() / 1000)), nonce = randomBytes(24).toString("base64url");
+    const signed = signedMessage(apiOrigin, method, path, "test", "Analyst", time, nonce, Buffer.from(body));
+    return owner.request.fetch(apiOrigin + path, {method, data:value ? body : undefined, headers:{
+      "content-type":"application/json", "x-fb-device":"test", "x-fb-actor":Buffer.from("Analyst").toString("base64url"),
+      "x-fb-time":time, "x-fb-nonce":nonce, "x-fb-signature":sign("sha256",signed,pair.privateKey).toString("base64url"),
+    }});
+  }
+  const endpoint = "/agent/api/bug-types/dictionary";
+  const rows = await (await signedRequest(endpoint + "?project=" + encodeURIComponent(name))).json();
+  const entry = rows.find(r => r.bug_type === "Incorrect result");
+  assert.equal(entry.code,"R1");
+  await card.getByRole("button",{name:"Edit definition"}).click();
+  const edit = {project:name,bug_type:entry.bug_type,revision:entry.revision,description:"New definition"};
+  assert.equal((await signedRequest(endpoint, edit)).status(),200);
+  await dialog.getByLabel("Definition").fill("New local draft");
+  await dialog.getByRole("button",{name:"Save"}).click();
+  await expect(dialog.getByRole("alert")).toContainText("changed");
+  await expect(dialog.getByLabel("Definition")).toHaveValue("New local draft");
+  await dialog.getByRole("button",{name:"Cancel"}).click();
+  await page.reload();
+  await expect(card).toContainText("New definition");
+  await card.getByRole("link").click();
+  await expect(page.locator(".finding")).toHaveCount(1);
+  await page.goBack();
+  await topics.getByRole("link",{name:"User guide"}).click();
+  await expect(page.locator("#topic")).toContainText("Claim issue");
+  await topics.getByRole("link",{name:"Agent guide"}).click();
+  await expect(page.locator("#topic")).toContainText("agent/request.ts");
+  await page.setViewportSize({width:390,height:790});
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await topics.getByRole("link",{name:"Bug types"}).click();
+  await page.getByRole("button",{name:"Add bug type"}).click();
+  await dialog.getByLabel("Bug type").fill("Slowdown");
+  await dialog.getByLabel("Definition").fill("Work completes slowly.");
+  await dialog.getByLabel("How to distinguish").fill("See R1 if results differ.");
+  await dialog.getByRole("button",{name:"Save"}).click();
+  await expect(page.locator(".type-list")).toContainText("Slowdown");
+  await page.getByLabel("Search bug types").fill("R1");
+  await expect(page.locator(".type-list article").first()).toContainText("Incorrect result");
+  await expect(page.locator(".type-list article")).toHaveCount(2);
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await page.close();
+}
+
 async function checkIssueEdits(owner, origin) {
   const page = await owner.newPage();
   await page.goto(origin + "/?project=Workbench");
@@ -1006,6 +1073,7 @@ try {
   await page.getByLabel("Version", { exact: true }).last().fill("v1");
   await page.getByRole("button", { name: "Create", exact: true }).click();
   await expect(page.locator("aside").getByText("Incorrect result", {exact: true})).toBeVisible();
+  await checkHelp(owner, origin, apiOrigin, pair);
   const prose = page.locator(".card .prose").first();
   await expect(prose.locator("p code")).toHaveText("LoadFile");
   await expect(prose.locator("li strong")).toHaveText("Observed");
@@ -1903,6 +1971,13 @@ try {
   await reader.goto(share);
   await expect(reader.locator('#filters [name="component"] option')).toHaveText(["All", "Index", "Search"]);
   assert.equal((await guest.request.get(origin + "/api/statistics")).status(), 403);
+  assert.equal((await guest.request.post(origin + "/api/bug-types/dictionary", { headers:{Origin:origin}, data:{} })).status(),403);
+  const guestHelp = await guest.newPage();
+  await guestHelp.goto(origin + "/help");
+  await expect(guestHelp.locator(".type-list")).toBeVisible();
+  await expect(guestHelp.locator(".type-list")).not.toContainText("Slowdown");
+  await expect(guestHelp.locator("#define, [data-edit]")).toHaveCount(0);
+  await guestHelp.close();
   await expect(reader.locator('a[href="/statistics"]')).toHaveCount(0);
   await reader.getByLabel("Select this page").check();
   await expect(reader.getByRole("button",{name:"Set field…"})).toHaveCount(0);
@@ -2026,6 +2101,7 @@ try {
     "External maintainer",
   );
   assert.equal((await external.request.get(origin + "/api/statistics")).status(), 403);
+  assert.equal((await external.request.post(origin + "/api/bug-types/dictionary", { headers:{Origin:origin}, data:{} })).status(),403);
   await expect(memberPage.locator('a[href="/statistics"]')).toHaveCount(0);
   const post = (context, path, data) =>
     context.request.post(origin + "/api/" + path, {

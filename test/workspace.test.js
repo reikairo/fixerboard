@@ -2,6 +2,7 @@ import { test, after, before } from "node:test";
 import assert from "node:assert/strict";
 import { generateKeyPairSync, sign, randomBytes } from "node:crypto";
 import { openDatabase, migrate } from "../src/db.ts";
+import { bugTypeDictionary, saveBugType } from "../src/bug-types.ts";
 import { parseReport } from "../src/catalog.ts";
 import {
   change,
@@ -47,6 +48,54 @@ before(async () => {
 });
 after(async () => {
   await db?.close();
+});
+
+test("project dictionaries preserve labels, count visible issues and protect concurrent edits", async () => {
+  const project = "Type reference";
+  const other = "Other reference";
+  await db.rows("INSERT INTO tracker_projects(name) VALUES($1),($2)", [project, other]);
+  const entry = { project, bug_type: "Slowdown", revision: 0, description: "Slower than expected.",
+    category: "Performance", code: "S1", example: "Long export", distinction: "Still progresses" };
+  const a = await create("Export", project);
+  const b = await create("Private export", project);
+  await db.rows("UPDATE tracker_issues SET bug_type='Slowdown', guest_visible=(id=$1) WHERE project=$2", [a.id,project]);
+  const [label] = await bugTypeDictionary(db, one, project);
+  assert.equal(label.issues, 2);
+  assert.equal(label.revision, 0);
+  const saved = await saveBugType(db, one, entry);
+  assert.equal(saved.revision, 1);
+  await assert.rejects(saveBugType(db, two, entry), {status:409});
+  await assert.rejects(saveBugType(db, two, {...entry, bug_type:"Other", code:"s1"}), {status:409});
+  await saveBugType(db, two, {...entry, project:other, description:"Other meaning"});
+  const edits = await Promise.allSettled(["First","Second"].map(description =>
+    saveBugType(db, two, {project, bug_type: entry.bug_type, revision:1, description})));
+  assert.equal(edits.filter(e => e.status === "fulfilled").length, 1);
+  assert.equal(edits.find(e => e.status === "rejected").reason.status, 409);
+  const [edited] = await bugTypeDictionary(db, owner, project);
+  assert.equal(edited.revision, 2);
+  assert.equal(edited.updated_by, two.name);
+  assert.equal(edited.code, entry.code);
+  assert.equal(edited.distinction, entry.distinction);
+  await saveBugType(db, one, {...entry, code:"", bug_type:"Unused"});
+  await migrate(db);
+  assert((await listFieldValues(db, one, "bug_type", true)).some(r => r.project === project && r.bug_type === "Unused"));
+  for (const role of ["guest","maintainer"]) {
+    const viewer = {role,project};
+    const rows = await bugTypeDictionary(db, viewer);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].issues, 1);
+    assert.equal(rows[0].description, edited.description);
+    assert(!("updated_by" in rows[0]));
+    assert.deepEqual(await bugTypeDictionary(db, viewer, other), []);
+    assert.deepEqual(await listFieldValues(db, viewer, "bug_type", false), ["Slowdown"]);
+  }
+  await db.rows("UPDATE tracker_issues SET bug_type='' WHERE id=$1", [a.id]);
+  assert.deepEqual(await bugTypeDictionary(db, {role:"guest",project}), []);
+  await db.rows("UPDATE tracker_issues SET bug_type='' WHERE id=$1", [b.id]);
+  assert((await bugTypeDictionary(db, owner, project)).every(r => r.issues === 0));
+  for (const change of [{revision:undefined},{description:" "},{example:42},{bug_type:"a".repeat(121)},{actor:"Beta"}])
+    await assert.rejects(saveBugType(db, one, {...entry,...change}), {status:400});
+  await assert.rejects(saveBugType(db, one, {...entry,project:"Missing project"}), {status:404});
 });
 
 test("simultaneous claims give one assignee, preserved when deferred and resumed", async () => {
