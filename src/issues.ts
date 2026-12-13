@@ -294,6 +294,26 @@ export async function changeWithRevision(q: Query, m: Member | Maintainer, id: n
   const [row] = await q.rows("SELECT " + version + " AS revision FROM tracker_issues WHERE id=$1", [id]);
   return { ...result, revision: row.revision };
 }
+export async function lockIssue(q: Query, m: Member | Maintainer, id: number, revision: unknown) {
+  const [old] = await q.rows(
+    "SELECT *, project_priority::text AS priority_before FROM tracker_issues WHERE id=$1" + (m.role === "maintainer" ? " AND guest_visible AND project=$2" : "") + " FOR UPDATE",
+    m.role === "maintainer" ? [id,m.project] : [id],
+  );
+  check(old, "Issue not found", 404);
+  if (revision !== undefined) {
+    // Read links in a fresh statement after acquiring the issue lock.
+    const expected = m.role === "maintainer"
+      ? (await q.rows("SELECT " + projectRevision + " AS revision FROM tracker_issues WHERE id=$1", [id]))[0].revision
+      : Number(old.revision);
+    check(
+      expected === (m.role === "maintainer" ? revision : integer(revision)),
+      "This issue has changed. Refresh it and try again.",
+      409,
+    );
+  }
+  return old;
+}
+
 export async function change(q: Query, m: Member | Maintainer, id: number, d: Row) {
   if (d.action === "duplicate" && m.role !== "maintainer") {
     // Lock both rows in a stable order, then recheck the target in projectAction
@@ -305,22 +325,7 @@ export async function change(q: Query, m: Member | Maintainer, id: number, d: Ro
       [id, issueReference(String(d.target ?? ""))],
     );
   }
-  const [old] = await q.rows(
-    "SELECT *, project_priority::text AS priority_before FROM tracker_issues WHERE id=$1" + (m.role === "maintainer" ? " AND guest_visible AND project=$2" : "") + " FOR UPDATE",
-    m.role === "maintainer" ? [id,m.project] : [id],
-  );
-  check(old, "Issue not found", 404);
-  if (d.revision !== undefined) {
-    // Read links in a fresh statement after acquiring the issue lock.
-    const expected = m.role === "maintainer"
-      ? (await q.rows("SELECT " + projectRevision + " AS revision FROM tracker_issues WHERE id=$1", [id]))[0].revision
-      : Number(old.revision);
-    check(
-      expected === (m.role === "maintainer" ? d.revision : integer(d.revision)),
-      "This issue has changed. Refresh it and try again.",
-      409,
-    );
-  }
+  const old = await lockIssue(q, m, id, d.revision);
   const by = m.role === "maintainer" ? m.name + " (project maintainer)" : m.name;
   if (d.action === "priority") {
     const raw = d.priority;
@@ -351,6 +356,29 @@ export async function change(q: Query, m: Member | Maintainer, id: number, d: Ro
     return { event: await event(q, id, by, "bug_type", "Bug type: " + (old.bug_type || "Unset") + " → " + (value || "Unset"), true) };
   }
   if (m.role === "maintainer") check(d.action === "comment", "Team access required",403);
+  if (d.action === "attachment") {
+    const filename = str(d.filename, 180);
+    const encoded = str(d.content, 7100000);
+    check(
+      /^[A-Za-z0-9+/]+={0,2}$/.test(encoded) &&
+        Buffer.from(encoded, "base64").length <= 5 * 1024 * 1024,
+      "Maximum file size is 5 MiB",
+    );
+    const eid = await event(q, id, m.name, "file", filename, d.visible === undefined || d.visible === true);
+    await q.rows("INSERT INTO tracker_files VALUES($1,$2,decode($3,'base64'))", [eid, filename, encoded]);
+    return { id: eid };
+  }
+  if (d.action === "snapshotVisibility") {
+    check(m.role === "owner" && typeof d.visible === "boolean", "Owner access required", 403);
+    const rows = await q.rows(
+      "UPDATE tracker_snapshots SET guest_visible=$3 WHERE id=$1 AND issue_id=$2 AND (NOT $3 OR publicly_readable) RETURNING id",
+      [integer(d.snapshot), id, d.visible],
+    );
+    check(rows.length, "Copy not found", 404);
+    await event(q, id, m.name, "visibility",
+      d.visible ? "GitHub copy shared with guests" : "GitHub copy hidden from guests");
+    return { ok: true };
+  }
   if (d.action === "comment") {
     str(d.body, 100000); // Validate without trimming Markdown indentation or hard breaks.
     return {
@@ -371,10 +399,10 @@ export async function change(q: Query, m: Member | Maintainer, id: number, d: Ro
     const next = {
       title: unchangedText(d.title, old.title) ? old.title : str(d.title, 500),
       description: descriptionText(d.description, old.description),
-      component: str(d.component ?? "", 120, false),
-      version: str(d.version ?? "", 120, false),
+      component: unchangedText(d.component, old.component) ? old.component : str(d.component ?? "", 120, false),
+      version: unchangedText(d.version, old.version) ? old.version : str(d.version ?? "", 120, false),
       severity: integer(d.severity ?? 0, 3, 0),
-      bug_type: str(d.bug_type ?? old.bug_type, 120, false),
+      bug_type: unchangedText(d.bug_type, old.bug_type) ? old.bug_type : str(d.bug_type ?? old.bug_type, 120, false),
     };
     const previous: Row = {};
     for (const [key, value] of Object.entries(next))

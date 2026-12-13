@@ -199,6 +199,7 @@ function bugTypeInput(name, value, listId) {
     '<datalist id="' + listId + '"></datalist>';
 }
 function suggestBugTypes(input, project) {
+  if (!input.list) return;
   async function refresh() {
     const scope = project();
     input.list.replaceChildren();
@@ -240,8 +241,9 @@ async function issueEditor(issue = {}) {
       levels.map((v, i) => [i, v]),
       initial.severity || 0,
     ) +
-    bugTypeInput("bug_type", initial.bug_type, "edit-bug-types") +
-    field("version", "Version", initial.version);
+    (/\r|\n/.test(initial.bug_type) ? area("bug_type", "Bug type", initial.bug_type)
+      : bugTypeInput("bug_type", initial.bug_type, "edit-bug-types")) +
+    (/\r|\n/.test(initial.version) ? area : field)("version", "Version", initial.version);
   const form = modal(creating ? "New issue" : "Edit", fields, creating ? "Create" : "Save",
     async ({ newComponent, ...data }, form) => {
       if (data.component === newChoice) data.component = newComponent;
@@ -270,6 +272,22 @@ function saved(key, fallback) {
     return JSON.parse(sessionStorage.getItem(key)) ?? fallback;
   } catch {
     return fallback;
+  }
+}
+function readFilters(key) {
+  try { return localStorage.getItem(key); }
+  catch { return null; }
+}
+function storeFilters(key, params) {
+  try {
+    if (!params) localStorage.removeItem(key);
+    else {
+      const settings = new URLSearchParams(params);
+      settings.delete("page");
+      localStorage.setItem(key, settings.toString());
+    }
+  } catch {
+    // The live list works without persistent browser storage.
   }
 }
 function stamp(value) {
@@ -534,7 +552,7 @@ async function prepareList(target, state, signal) {
   }
   const iteration = /^\/iterations\/(\d+)$/.exec(target.pathname)?.[1];
   const key = me.role === "maintainer" ? "fb-list-maintainer-" + me.id : "fb-list-" + (me.name || me.project);
-  const settings = localStorage.getItem(key);
+  const settings = readFilters(key);
   if (!leavingSelection && state?.issueQuery == null && !params.size && !iteration && settings)
     for (const [k, v] of new URLSearchParams(settings)) params.set(k, v);
   if (params.get("view") === "mine") {
@@ -869,9 +887,9 @@ function list({ params, key, result, catalog, components }) {
   }
   async function navigateList(query, { path = location.pathname, control, fromHistory = false, reset = false, editRefresh = false, sorting = false } = {}) {
     const leavingSelection = shouldLeaveSelection(query);
-    // Removing the last check returns to the previous list. Restore its
-    // applied filters, but keep any unfinished search in the input.
-    const draftSearch = leavingSelection && pageForm.elements.q.value !== (params.get("q") || "")
+    // Keep unapplied text separate from the filters that produced the rows.
+    const switchingSelection = (query.get("view") === "selected") !== (params.get("view") === "selected");
+    const draftSearch = (leavingSelection || switchingSelection) && pageForm.elements.q.value !== (params.get("q") || "")
       ? pageForm.elements.q.value : null;
     if (leavingSelection) {
       const previous = selectionReturnList();
@@ -935,12 +953,6 @@ function list({ params, key, result, catalog, components }) {
         }
         updateHeadings();
         updateListNav();
-        if (reset) localStorage.removeItem(key);
-        else if (path === "/" && !params.has("view")) {
-          const settings = new URLSearchParams(params);
-          settings.delete("page");
-          localStorage.setItem(key, settings.toString());
-        }
       }
       const restoreFocus = editRefresh ? inlineFocus() : null;
       rowEvents.abort();
@@ -953,6 +965,8 @@ function list({ params, key, result, catalog, components }) {
       restoreFocus?.();
       updatePagers();
       updateListSelection();
+      if (!control && (reset || (path === "/" && !params.has("view"))))
+        storeFilters(key, reset ? null : params);
       if (control && !control.closest(".list-controls")) {
         const upperPager = app.querySelector(".list-controls .pager");
         const actionsBottom = app.querySelector("#bulk")?.getBoundingClientRect().bottom;
@@ -1039,16 +1053,6 @@ function list({ params, key, result, catalog, components }) {
     },
   };
   updatePagers();
-  const all = app.querySelector("#all");
-  if (all)
-    all.onchange = () => {
-      for (const c of app.querySelectorAll("input[data-id]")) c.checked = all.checked;
-      for (const row of result.rows) {
-        if (all.checked) selection.set(String(row.id), row.revision);
-        else selection.delete(String(row.id));
-      }
-      saveListSelection();
-    };
   bindIssueRows(result.rows, rowEvents.signal);
   updateListSelection();
   pinColumnHeadings(table, lifetime.signal);
@@ -1165,18 +1169,21 @@ function bindFields(root, rows) {
   }
   return issues;
 }
-function saveIssueChange(r, data) {
-  if (r.revision == null) return api("issues/" + r.id, data);
+function advanceSelection(id, previous, revision) {
+  const key = String(id);
+  if (previous != null && revision != null && selection.get(key) === previous) {
+    selection.set(key, revision);
+    remember(selections(), [...selection]);
+  }
+}
+function saveIssueChange(r, data, path = "issues/" + r.id) {
+  if (r.revision == null) return api(path, data);
   // Preserve optimistic locking when the next field blurs before the previous write returns.
   const prior = issueWrites.get(r) || Promise.resolve();
   const request = prior.catch(() => {}).then(async () => {
-    const saved = await api("issues/" + r.id, { ...data, revision: r.revision, returnRevision: true });
+    const saved = await api(path, { ...data, revision: r.revision, returnRevision: true });
     if (saved.revision != null) {
-      const id = String(r.id);
-      if (selection.has(id) && selection.get(id) === r.revision) {
-        selection.set(id, saved.revision);
-        remember(selections(), [...selection]);
-      }
+      advanceSelection(r.id, r.revision, saved.revision);
       r.revision = saved.revision;
     }
     return saved;
@@ -1190,7 +1197,8 @@ function editField(cell, button, r, key) {
   if (key === "severity") choices = levels.map((name, i) => [String(i), name]);
   if (key === "guest_visible") choices = [["false", "Team only"], ["true", "Visible to guests"]];
   if (key === "iteration_id") choices = [["", "—"], ...iterations.filter(i => i.project === r.project).map(i => [i.id, i.name])];
-  const input = document.createElement(choices ? "select" : key === "description" ? "textarea" : "input");
+  const multiline = key === "description" || /[\r\n]/.test(previous);
+  const input = document.createElement(choices ? "select" : multiline ? "textarea" : "input");
   if (choices) for (const [value, label] of choices) input.add(new Option(label, value));
   input.className = "inline-control";
   input.value = previous;
@@ -1201,7 +1209,7 @@ function editField(cell, button, r, key) {
   editor.className = "inline-editor";
   editor.append(input);
   cell.replaceChildren(editor);
-  if (key === "bug_type" || key === "component") {
+  if (!multiline && (key === "bug_type" || key === "component")) {
     const list = document.createElement("datalist");
     list.id = "options-" + key + "-" + r.id;
     input.setAttribute("list", list.id);
@@ -1221,7 +1229,7 @@ function editField(cell, button, r, key) {
   }
   input.onkeydown = event => {
     if (event.isComposing || saving) return;
-    if (event.key === "Enter" && key !== "description") {
+    if (event.key === "Enter" && !multiline) {
       event.preventDefault();
       input.blur();
     } else if (event.key === "Escape") {
@@ -1302,14 +1310,24 @@ function fieldEditFinished(cell, changed) {
 }
 function bindIssueRows(rows, signal) {
   const issues = bindFields(app, rows);
-  app.querySelectorAll("input[data-id]").forEach(
-    (c) =>
-      (c.onchange = () => {
-        if (c.checked) selection.set(c.dataset.id, issues.get(c.dataset.id).revision);
-        else selection.delete(c.dataset.id);
-        saveListSelection();
-      }),
-  );
+  // Both selection paths must use the same rendered rows and revisions.
+  const boxes = app.querySelectorAll("input[data-id]");
+  const mark = box => {
+    if (box.checked) selection.set(box.dataset.id, issues.get(box.dataset.id).revision);
+    else selection.delete(box.dataset.id);
+  };
+  for (const box of boxes) box.onchange = () => {
+    mark(box);
+    saveListSelection();
+  };
+  const all = app.querySelector("#all");
+  if (all) all.onchange = () => {
+    for (const box of boxes) {
+      box.checked = all.checked;
+      mark(box);
+    }
+    saveListSelection();
+  };
   for (const el of app.querySelectorAll("details[data-issue]")) {
     const description = el.querySelector(".issue-description");
     const summary = el.querySelector("summary");
@@ -1572,7 +1590,9 @@ async function visit(target, fromHistory = false, sourceForm = null) {
     if (request.signal.aborted) return;
     if (fromHistory && displayedUrl !== location.href) history.replaceState(displayedState, "", displayedUrl);
     if (!current && !activeList) throw error;
-    notice(error);
+    notice(sourceForm && issue
+      ? new Error("Saved. Could not load issue #" + issue[1] + ". " + error.message)
+      : error);
   } finally {
     if (viewRequest === request) {
       viewRequest = null;
@@ -1866,11 +1886,13 @@ dialog.addEventListener("close", () => {
   if (!dialog.open && dialog.querySelector('[name="url"][readonly]')) dialog.replaceChildren();
   showAccessLink();
 });
-let accessRequest = 0;
+let accessRequest = 0, currentDevice;
 async function access() {
+  if (!me) return;
   const request = ++accessRequest;
   const [shares, devices, maintainers] = await Promise.all([api("shares"), api("devices"), api("maintainers")]);
   if (request !== accessRequest) return;
+  currentDevice = devices.find(d => d.current)?.id;
   nav("access");
   app.innerHTML =
     '<h2>Project maintainers</h2><section class="card">'+btn("Invite maintainer","invite",true)+
@@ -1906,6 +1928,14 @@ async function access() {
       .join("") +
     "</section>";
 }
+let projectRequest = 0;
+async function refreshProjects() {
+  const request = ++projectRequest;
+  const updated = await api("projects");
+  if (request !== projectRequest) return;
+  projects = updated;
+  projectList();
+}
 function projectList() {
   nav("projects");
   const rows = projects.map(p =>
@@ -1924,6 +1954,9 @@ async function mutateIssue(issue, action, params = {}) {
   const id = issue.id;
   if (current?.issue.id !== id) throw new Error("The issue is no longer open.");
   await saveIssueChange(issue, { action, ...params });
+  await refreshSavedIssue(id);
+}
+async function refreshSavedIssue(id) {
   // The write has committed. A failed readback must not offer to send it again.
   try {
     await refreshIssue(id);
@@ -2092,33 +2125,39 @@ async function route(action) {
         ),
       "Save",
       async (d, form) => {
-        const r = await api("github", {
+        const data = {
           project: issue?.project || d.project,
           issue: issue?.id,
           url: d.url,
           mode: d.mode,
-        });
-        if (issue && current?.issue.id === issue.id) await refreshIssue(issue.id);
-        else if (!issue) await visit(new URL("/issues/" + r.id, location.origin), false, form);
+        };
+        if (issue) {
+          await saveIssueChange(issue, data, "github");
+          await refreshSavedIssue(issue.id);
+        } else {
+          const r = await api("github", { ...data, returnRevision: true });
+          advanceSelection(r.id, r.previousRevision, r.revision);
+          await visit(new URL("/issues/" + r.id, location.origin), false, form);
+        }
       },
     );
   }
   if (key === "refresh") {
     const s = current.snapshots.find((s) => s.id == arg);
     try {
-      await api("github", {
+      await saveIssueChange(issue, {
         project: issue.project,
         issue: issue.id,
         url: s.url,
         refresh: true,
-      });
+      }, "github");
     } catch (error) {
       // A missing GitHub issue hides the saved copy. A conflict means another
       // refresh already updated it. Show the current state alongside the error.
       if (error.status === 404 || error.status === 409) await refreshIssue(issue.id);
       throw error;
     }
-    await refreshIssue(issue.id);
+    await refreshSavedIssue(issue.id);
     return;
   }
   if (key === "snap") {
@@ -2285,16 +2324,23 @@ async function route(action) {
       existing ? "Add" : "Create",
       async (d) => {
         await api("projects", d);
-        location.reload();
+        void refreshProjects().catch(error => notice(new Error("Project saved. Reload to refresh projects. " + error.message)));
       },
     );
   }
   if (key === "revokeMaintainer") return modal("Revoke project access","<p>This ends the maintainer’s sessions and invalidates their invitation and passkey for this project.</p>","Revoke access",async () => {
-    await api("maintainers",{revoke:arg}); await access();
+    await api("maintainers", { revoke: arg });
+    void access().catch(error => notice(new Error("Access revoked. Reload to refresh access. " + error.message)));
   });
   if (key === "revokeShare" || key === "revokeDevice") {
+    const signingOut = key === "revokeDevice" && String(currentDevice) === arg;
     await api(key === "revokeShare" ? "shares" : "devices", { revoke: arg });
-    location.reload();
+    if (signingOut) {
+      accessRequest++;
+      login();
+      return;
+    }
+    await access().catch(error => notice(new Error("Access revoked. Reload to refresh access. " + error.message)));
   }
 }
 document.addEventListener("click", async (e) => {

@@ -14,7 +14,7 @@ import {
   changeWithRevision,
   createIssue,
   detail,
-  event,
+  lockIssue,
   listIssues,
   resolveSelection,
   listFieldValues,
@@ -325,11 +325,12 @@ export function server(db: Database, config: Config) {
         const args = [project, canonical, requested];
         const reusable = (state: string) => !d.refresh && (d.mode === "link" || state !== "link");
         const [existing] = await db.rows(lookup, args);
-        if (existing && reusable(existing.state)) return send({ id: existing.id });
+        const reuse = existing && reusable(existing.state);
+        if (reuse && d.revision === undefined && !d.returnRevision) return send({ id: existing.id });
         // Credentials for private repositories are available only to the owner.
 
         const snap =
-          d.mode === "link"
+          reuse ? null : d.mode === "link"
             ? {
                 url: canonical,
                 publicly_readable: false,
@@ -360,99 +361,35 @@ export function server(db: Database, config: Config) {
               [project],
             );
             check(locked, "Project not found", 404);
+            // Visibility edits lock the issue before the snapshot. Use the same
+            // order here, after the network request has completed.
+            const target = requested ?? existing?.id;
+            const before = target ? await lockIssue(q, member, target, d.revision) : null;
+            check(!before || before.project === project, "Issue not found", 404);
             const [cached] = await q.rows(lookup + " FOR UPDATE OF s", args);
-            if (cached && reusable(cached.state)) return { id: cached.id };
-            check(cached?.id === existing?.id && cached?.version === existing?.version,
+            if (cached && reusable(cached.state)) {
+              if (d.returnRevision && cached.id === target && before)
+                return { id: cached.id, revision: before.revision, previousRevision: before.revision };
+              return { id: cached.id };
+            }
+            check(snap && cached?.id === existing?.id && cached?.version === existing?.version,
               "This GitHub copy changed during refresh. Review the latest copy.", 409);
             const id = requested ?? cached?.id ?? (await createIssue(q, member, {
               project,
               title: snap.payload.title,
               description: canonical,
             })).id;
-            check(
-              (
-                await q.rows(
-                  "SELECT id FROM tracker_issues WHERE id=$1 AND project=$2",
-                  [id, project],
-                )
-              ).length,
-              "Issue not found",
-              404,
-            );
             await attachSnapshot(q, id, member, snap);
+            if (d.returnRevision) {
+              const [row] = await q.rows("SELECT revision FROM tracker_issues WHERE id=$1", [id]);
+              return { id, revision: row.revision, previousRevision: before?.revision };
+            }
             return { id };
           }),
         );
       }
       if (match) {
         const id = integer(match[1]);
-        if (d.action === "attachment") {
-          const filename = str(d.filename, 180);
-          const encoded = str(d.content, 7100000);
-          check(
-            /^[A-Za-z0-9+/]+={0,2}$/.test(encoded) &&
-              Buffer.from(encoded, "base64").length <= 5 * 1024 * 1024,
-            "Maximum file size is 5 MiB",
-          );
-          return send(
-            await db.transaction(async (q) => {
-              check(
-                (
-                  await q.rows(
-                    "SELECT id FROM tracker_issues WHERE id=$1 FOR UPDATE",
-                    [id],
-                  )
-                ).length,
-                "Issue not found",
-                404,
-              );
-              const eid = await event(
-                q,
-                id,
-                member.name,
-                "file",
-                filename,
-                d.visible === undefined || d.visible === true,
-              );
-              await q.rows(
-                "INSERT INTO tracker_files VALUES($1,$2,decode($3,'base64'))",
-                [eid, filename, encoded],
-              );
-              return { id: eid };
-            }),
-          );
-        }
-        if (d.action === "snapshotVisibility") {
-          check(
-            member.role === "owner" && typeof d.visible === "boolean",
-            "Owner access required",
-            403,
-          );
-          return send(
-            await db.transaction(async (q) => {
-              check(
-                (
-                  await q.rows(
-                    "UPDATE tracker_snapshots SET guest_visible=$3 WHERE id=$1 AND issue_id=$2 AND (NOT $3 OR publicly_readable) RETURNING id",
-                    [integer(d.snapshot), id, d.visible],
-                  )
-                ).length,
-                "Copy not found",
-                404,
-              );
-              await event(
-                q,
-                id,
-                member.name,
-                "visibility",
-                d.visible
-                  ? "GitHub copy shared with guests"
-                  : "GitHub copy hidden from guests",
-              );
-              return { ok: true };
-            }),
-          );
-        }
         return send(await db.transaction(q => changeWithRevision(q, member, id, d)));
       }
       if (path === "/api/iterations") {

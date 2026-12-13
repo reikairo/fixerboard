@@ -341,7 +341,7 @@ async function checkDelayedSaves(owner, origin, db) {
   const submit = () => dialog.locator("button.primary").click();
   const escape = () => page.keyboard.press("Escape");
   // Hold the response after the write commits, then open another editor.
-  async function delayed(path, next) {
+  async function delayed(path, next, start = submit) {
     const url = origin + "/api/" + path;
     const ready = Promise.withResolvers(), release = Promise.withResolvers();
     await page.route(url, async route => {
@@ -352,9 +352,9 @@ async function checkDelayedSaves(owner, origin, db) {
     }, { times: 1 });
     let finished;
     try {
-      await submit();
+      await start();
       await ready.promise;
-      await escape();
+      if (start === submit) await escape();
       await next();
       finished = page.waitForResponse(url);
     } finally {
@@ -381,6 +381,29 @@ async function checkDelayedSaves(owner, origin, db) {
   await expect(dialog.locator("[name=name]")).toHaveValue("Unfinished invitation");
   await escape();
   await expect(dialog.locator("[name=url]")).toHaveValue(/\/share#.+/);
+  await escape();
+
+  const reader = page.locator(".link-row").filter({ hasText: "Reader" });
+  const revoke = () => reader.getByRole("button", { name: "Revoke", exact: true }).click();
+  await delayed("shares", async () => {
+    await action("invite");
+    await dialog.locator("[name=name]").fill("Second reviewer");
+    await submit();
+    await expect(dialog.locator("[name=url]")).toHaveValue(/\/invite#.+/);
+  }, revoke);
+  await expect(reader).toHaveCount(0);
+  await expect(dialog.locator("[name=url]")).toHaveValue(/\/invite#.+/);
+  await escape();
+
+  await page.goto(origin + "/?view=projects");
+  await action("project");
+  await dialog.locator("[name=name]").fill("Delayed project");
+  await delayed("projects", async () => {
+    await action("project");
+    await dialog.locator("[name=name]").fill("Keep this project");
+  });
+  await expect(page.getByRole("cell", { name: "Delayed project" })).toBeVisible();
+  await expect(dialog.locator("[name=name]")).toHaveValue("Keep this project");
   await escape();
 
   await page.goto(origin + "/?view=team");
@@ -438,6 +461,79 @@ async function checkDelayedSaves(owner, origin, db) {
   }
   await expect(page.locator(".finding > a")).toHaveText(["Delay test two"]);
   await expect(cell).toHaveText("v18");
+  await page.close();
+}
+
+async function checkListPersistence(owner, origin, db) {
+  const page = await owner.newPage();
+  const dialog = page.getByRole("dialog");
+  const action = key => page.locator('[data-action="' + key + '"]').first().click();
+  const save = () => dialog.locator("button.primary").click();
+  const [first, second] = await db.rows(`INSERT INTO tracker_issues
+    (project,source_id,title,description,bug_type,version) VALUES
+    ('Workbench','STORE-1','First sample','One','',''),
+    ('Workbench','STORE-2','Second sample','Two',E'Logic\\r\\nTiming',E'v1\\nv2')
+    RETURNING id,bug_type,version`);
+  const list = origin + "/?project=Workbench&q=STORE-2";
+  const endpoint = origin + "/api/issues/" + second.id;
+  const read = async id => (await (await owner.request.get(origin + "/api/issues/" + id)).json()).issue;
+  // Deny both reading and writing preferences, leaving session storage usable.
+  await page.addInitScript(() => {
+    Object.defineProperty(window, "localStorage", {
+      get() { throw new DOMException("Storage unavailable", "SecurityError"); },
+    });
+  });
+  await page.goto(origin + "/?project=Workbench&q=STORE-1");
+  const titles = page.locator(".finding > a");
+  const query = page.locator("#filters [name=q]");
+  await expect(titles).toHaveText(["First sample"]);
+  await query.fill("STORE-2");
+  await query.press("Enter");
+  await expect(titles).toHaveText(["Second sample"]);
+  await page.locator("#all").check();
+  await action("listIds");
+  await expect(dialog.locator("[name=identifiers]")).toHaveValue("STORE-2");
+  await page.keyboard.press("Escape");
+  await query.fill("unsent search");
+  await page.locator("#show-selected").click();
+  await page.waitForURL(/view=selected/);
+  await expect(query).toHaveValue("unsent search");
+  await query.fill("changed search");
+  await page.locator("#show-selected").click();
+  await page.waitForURL(url => url.searchParams.get("q") === "STORE-2");
+  await expect(query).toHaveValue("changed search");
+  await titles.click();
+  await action("edit");
+  await dialog.locator("[name=title]").fill("Second sample edited");
+  await save();
+  await expect(page.getByRole("heading", { name: "Second sample edited", exact: true })).toBeVisible();
+  const edited = await read(second.id);
+  assert.equal(edited.bug_type, second.bug_type);
+  assert.equal(edited.version, second.version);
+
+  await action("file");
+  await dialog.locator("input[type=file]").setInputFiles({
+    name: "record.txt", mimeType: "text/plain", buffer: Buffer.from("one"),
+  });
+  await save();
+  await expect(page.getByRole("link", { name: "record.txt" })).toBeVisible();
+  await action("github");
+  await dialog.locator("[name=url]").fill("https://github.com/example/sample/issues/8");
+  await dialog.locator("[name=mode]").selectOption("link");
+  await page.route(endpoint, route =>
+    route.fulfill({ status: 503, json: { error: "Read unavailable" } }), { times: 1 });
+  await save();
+  await expect(dialog).toHaveCount(0);
+  await expect(page.locator("#error")).toContainText("Saved.");
+  assert.equal((await (await owner.request.get(endpoint)).json()).snapshots.length, 1);
+  await page.goto(list);
+  await action("bulkField");
+  await dialog.locator("[name=field]").selectOption("version");
+  await dialog.locator("[name=value]").fill("v3");
+  await save();
+  await expect(dialog).toHaveCount(0);
+  assert.equal((await read(first.id)).version, "");
+  assert.equal((await read(second.id)).version, "v3");
   await page.close();
 }
 
@@ -643,6 +739,12 @@ async function checkDraftAndImport(owner, origin, db) {
     assert.equal((await earlier).status(), 409);
     await expect(first.getByRole("link", { name: "Later" })).toBeVisible();
     assert.equal((await detail()).snapshots[0].payload.title, "Later");
+    const stale = await owner.request.post(endpoint, {
+      headers: { Origin: origin },
+      data: { action: "snapshotVisibility", snapshot: snapshots[0].id, visible: false, revision: original.revision },
+    });
+    assert.equal(stale.status(), 409);
+    assert.equal((await detail()).snapshots[0].guest_visible, true);
     version = "Missing";
     await refresh(first).click();
     await expect(first.locator("article.history .meta")).toContainText("Internal copy");
@@ -2048,6 +2150,7 @@ try {
   await checkSelectionEdits(owner, origin);
   await checkDraftAndImport(owner, origin, db);
   await checkDelayedSaves(owner, origin, db);
+  await checkListPersistence(owner, origin, db);
   await page.getByRole("link", { name: "My issues" }).click();
   await expect(
     page.getByRole("link", { name: "Search skips the last result" }),

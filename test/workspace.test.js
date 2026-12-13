@@ -1010,6 +1010,33 @@ test("pre-tracing summaries and retried flushes cannot duplicate or invent trace
   await stats.close();
 });
 
+test("attachments and snapshot visibility check and return the locked revision", async () => {
+  const { id } = await create("Revision checks for uploads");
+  const read = () => detail(db, owner, id);
+  const changeAt = (revision, data) => db.transaction(q =>
+    changeWithRevision(q, owner, id, { ...data, revision, returnRevision: true }));
+  const initial = (await read()).issue.revision;
+  const snapshot = await db.transaction(q => attachSnapshot(q, id, owner, {
+    url: "https://github.com/example/sample/issues/8", publicly_readable: true,
+    payload: { title: "Test", body: "", state: "open", labels: [], comments: [] },
+  }));
+  const file = { action: "attachment", filename: "note.txt", content: "dGVzdA==" };
+  const hide = { action: "snapshotVisibility", snapshot: snapshot.id, visible: false };
+  const before = await read();
+  await assert.rejects(changeAt(initial, file), {status: 409});
+  await assert.rejects(changeAt(initial, hide), {status: 409});
+  assert.deepEqual(await read(), before);
+  const uploaded = await changeAt(before.issue.revision, file);
+  assert.equal(uploaded.revision, before.issue.revision + 1);
+  assert.equal((await read()).history.at(-1).id, uploaded.id);
+  await assert.rejects(act(one, id, "snapshotVisibility", hide), {status: 403});
+  const hidden = await changeAt(uploaded.revision, hide);
+  const after = await read();
+  assert.equal(hidden.revision, uploaded.revision + 1);
+  assert.equal(after.issue.revision, hidden.revision);
+  assert.equal(after.snapshots[0].guest_visible, false);
+});
+
 test("plain issue browsing does not opt into search transactions", async () => {
   const stages = [];
   const q = { async rows(sql, args, stage) {
