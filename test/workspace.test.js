@@ -454,6 +454,63 @@ test("classification patches only supplied fields and rejects a stale batch atom
   assert.equal(list.rows[0].revision, updated.revision);
 });
 
+test("maintainers can assign free text only on shared issues in their project", async () => {
+  const project = "Project assignments";
+  await db.rows("INSERT INTO tracker_projects(name) VALUES($1)", [project]);
+  const [account] = await db.rows("INSERT INTO tracker_maintainers(project,name) VALUES($1,'Coordinator') RETURNING id", [project]);
+  const maint = { ...account, role: "maintainer", name: "Coordinator", project };
+  const { id } = await create("Assign this", project);
+  const second = await create("Another task", project);
+  const outside = await create("Different project");
+  const ids = [id, second.id];
+  const assignee = "<Сборка & QA> / @partner + 7";
+  const read = async () => (await detail(db, maint, id)).issue;
+  const assign = value => act(maint, id, "assign", { assignee: value });
+  await act(one, id, "claim");
+  await act(one, id, "defer", { note: "Private next step" });
+  const saved = await assign(assignee);
+  assert.equal(saved.status, "active");
+  const internal = await detail(db, owner, id);
+  assert.equal(internal.issue.assignee, assignee);
+  assert.equal(internal.issue.next_step, "Private next step");
+  assert.equal(internal.history.at(-1).actor, "Coordinator (project maintainer)");
+  const current = await read();
+  const list = await listIssues(db, maint, new URLSearchParams({ assignee, sort: "assignee" }));
+  assert.equal(list.total, 1);
+  for (const row of [current, list.rows[0]]) {
+    assert.equal(row.assignee, assignee);
+    for (const key of ["next_step", "verifier", "iteration_id", "guest_visible"]) assert.ok(!(key in row));
+  }
+  const visitor = { ...guest, project };
+  assert.ok(!JSON.stringify(await detail(db, visitor, id)).includes(assignee));
+  assert.ok(!("assignee" in (await listIssues(db, visitor, new URLSearchParams())).rows[0]));
+  assert.deepEqual((await listIssues(db, maint, new URLSearchParams("free=1"))).rows.map(r => r.id), [second.id]);
+  await assert.rejects(act(one, id, "assign", { assignee }), { status: 403 });
+  await assert.rejects(act(maint, id, "reviewer", { name: one.name }), { status: 403 });
+  await assert.rejects(assign(undefined), { status: 400 });
+  await assert.rejects(assign("a".repeat(101)), { status: 400 });
+  const preview = await previewBatch(db, maint, ids);
+  await act(owner, id, "assign", { assignee: "Someone else" });
+  await assert.rejects(act(maint, id, "assign", { revision: current.revision, assignee }), { status: 409 });
+  const update = { action: "assign", ids, assignee };
+  await assert.rejects(batch(db, maint, { ...update, ...preview }), { status: 409 });
+  assert.deepEqual(await batch(db, maint, update), { updated: 2, unchanged: 0 });
+  assert.deepEqual(await batch(db, maint, update), { updated: 0, unchanged: 2 });
+  await act(owner, second.id, "visibility", { visible: false });
+  for (const other of [second.id, outside.id]) {
+    await assert.rejects(act(maint, other, "assign", { assignee }), { status: 404 });
+    await assert.rejects(batch(db, maint, { ...update, ids: [id, other], assignee: "" }), { status: 404 });
+    assert.equal((await read()).assignee, assignee);
+  }
+  await assign("  ");
+  assert.equal((await read()).assignee, null);
+  assert.equal((await read()).status, "open");
+  await db.rows("UPDATE tracker_issues SET withdrawn=true WHERE id=$1", [id]);
+  await assert.rejects(assign(assignee), { status: 409 });
+  await db.rows("UPDATE tracker_issues SET withdrawn=false,status='done' WHERE id=$1", [id]);
+  await assert.rejects(assign(assignee), { status: 409 });
+});
+
 test("maintainer writes check the visible revision under lock and return its replacement", async () => {
   const maint = { role: "maintainer", id: 123, name: "Project contributor", project: "Revision checks" };
   await db.rows("INSERT INTO tracker_projects(name) VALUES($1)", [maint.project]);

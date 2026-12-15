@@ -58,6 +58,7 @@ let listVersion = 0;
 let displayedUrl = location.href, displayedState = history.state;
 const authorized = () => me && (me.role === "owner" || me.role === "agent");
 const collaborator = () => me && me.role !== "guest";
+const canAssign = () => me.role === "owner" || me.role === "maintainer";
 const projectStates = {active:"In progress", question:"Information requested", review:"Awaiting verification", returned:"Returned for work", verified:"Verified"};
 let inviteToken;
 function recordLocation() {
@@ -579,6 +580,7 @@ async function prepareList(target, state, signal) {
   const settings = readFilters(key);
   if (!leavingSelection && state?.issueQuery == null && !params.size && !iteration && settings)
     for (const [k, v] of new URLSearchParams(settings)) params.set(k, v);
+  if (!authorized() && params.get("view") === "mine") params.delete("view");
   if (params.get("view") === "mine") {
     params.set("assignee", me.name);
     if (params.has("free")) {
@@ -657,21 +659,21 @@ function list({ params, key, result, catalog, components }) {
   const extra =
     bugTypeInput("bug_type", params.get("bug_type") || "", "filter-bug-types") +
     field("version", "Version", params.get("version")) +
+    (collaborator() ? field("assignee", "Assignee", params.get("assignee")) : "") +
     (authorized()
-      ? field("assignee", "Assignee", params.get("assignee")) +
-        select(
+      ? select(
           "iteration",
           "Iteration",
           iterations.map((i) => [i.id, i.project + " · " + i.name]),
           params.get("iteration"),
           true,
-        ) +
-        checkbox("free", "Unassigned only", params.get("free") === "1")
-      : "");
+        )
+      : "") +
+    (collaborator() ? checkbox("free", "Unassigned only", params.get("free") === "1") : "");
   const sortOrder = query => (query.get("sort") || "").split(",").filter(Boolean);
   const sortOpt = Object.entries(sortFields)
-    .filter(([k]) => k !== "priority" || collaborator())
-    .filter(([k]) => authorized() || !["updated", "assignee"].includes(k))
+    .filter(([k]) => collaborator() || !["priority", "assignee"].includes(k))
+    .filter(([k]) => authorized() || k !== "updated")
     .flatMap(([k, v]) => [
       [k, v + " ↑"],
       ["-" + k, v + " ↓"],
@@ -691,7 +693,7 @@ function list({ params, key, result, catalog, components }) {
     sortHeading(["severity", "Severity"]) +
     (collaborator() ? sortHeading(["priority", "Project<br>priority"]) : "") +
     sortHeading(["status", "Status"]) +
-    (authorized() ? sortHeading(["assignee", "Assignee"]) : "") +
+    (collaborator() ? sortHeading(["assignee", "Assignee"]) : "") +
     sortHeading(["version", "Version"]) + "</tr>";
   updateListNav();
   app.innerHTML =
@@ -1121,10 +1123,10 @@ function issueRows(rows) {
         '">' +
         esc(issueStatus(r)) +
         "</span></td>" +
-        (authorized()
+        (collaborator()
           ? "<td>" +
             issueValue(r, "assignee") +
-            (r.next_step
+            (authorized() && r.next_step
               ? '<div class="list-note">' + esc(r.next_step) + "</div>"
               : "") +
             "</td>"
@@ -1149,7 +1151,8 @@ const fieldLabels = {
 function canEditField(r, key) {
   if (key === "project_priority" || key === "bug_type") return collaborator();
   if (key === "guest_visible") return me.role === "owner";
-  if (key === "assignee" || key === "verifier") return me.role === "owner" && !r.withdrawn && r.status !== "done";
+  if (key === "assignee") return canAssign() && !r.withdrawn && r.status !== "done";
+  if (key === "verifier") return me.role === "owner" && !r.withdrawn && r.status !== "done";
   return authorized();
 }
 function fieldDisplay(r, key) {
@@ -1244,6 +1247,7 @@ function editField(cell, button, r, key) {
   input.value = previous;
   const initialValue = input.value;
   if (key === "project_priority") input.inputMode = "decimal";
+  if (key === "assignee") input.maxLength = 100;
   input.setAttribute("aria-label", fieldLabels[key] + " for " + r.source_id);
   const editor = document.createElement("span");
   editor.className = "inline-editor";
@@ -1830,7 +1834,8 @@ function renderIssue(data) {
     '<aside class="card"><dl class="kv">' +
     kv("Status", issueStatus(r)) +
     editable("severity") + editable("component") + editable("bug_type") + editable("version") +
-    (internal ? editable("assignee") + kv("Next step", r.next_step) + editable("iteration_id") : "") +
+    (collaborator() ? editable("assignee") : "") +
+    (internal ? kv("Next step", r.next_step) + editable("iteration_id") : "") +
     (me.role === "owner" ? editable("guest_visible") : "") +
     "</dl>" +
     '<p><a href="/help?' + esc(new URLSearchParams({ project: r.project, q: r.bug_type || "" })) +
@@ -2035,7 +2040,8 @@ async function bulkFieldDialog() {
     ["question", "Information requested"], ["link", "GitHub issue or PR"]];
   if (authorized()) fields.push(["title","Title"], ["description","Description"], ["component","Component"],
     ["version","Version"], ["severity","Severity"], ["iteration","Iteration"]);
-  if (me.role === "owner") fields.push(["assign","Assignee"], ["reviewer","Reviewer"], ["visibility","Guest visibility"]);
+  if (canAssign()) fields.push(["assign","Assignee"]);
+  if (me.role === "owner") fields.push(["reviewer","Reviewer"], ["visibility","Guest visibility"]);
   const form = modal("Set a field on " + ids.length + " selected issues",
     select("field", "Field", fields) + '<div class="form" data-value></div>', "Apply",
     async ({field: key, value, newName, project}) => {
@@ -2078,6 +2084,7 @@ async function bulkFieldDialog() {
     switch (key) {
       case "bug_type": input = bugTypeInput("value", "", "bulk-bug-types"); break;
       case "priority": input = field("value", "Project priority (blank to clear)", "", 'inputmode="decimal" maxlength="80"'); break;
+      case "assign": input = field("value", "Assignee (blank to clear)", "", 'maxlength="100"'); break;
       case "severity": input = select("value","Severity", levels.map((label, i) => [i, label])); break;
       case "visibility": input = select("value","Guest visibility", [["shared","Visible"], ["hidden","Hidden"]]); break;
       case "iteration":
@@ -2088,7 +2095,7 @@ async function bulkFieldDialog() {
       case "question": input = area("value","Question for the reporter"); break;
       case "description": input = area("value","Description"); break;
       default: input = field("value", fields.find(([id]) => id === key)[1], "",
-        ["assign", "link", "title"].includes(key) ? "required" : "");
+        ["link", "title"].includes(key) ? "required" : "");
     }
     form.querySelector("[data-value]").innerHTML = input;
     if (key === "bug_type") suggestBugTypes(form.elements.value, () => filter.get("project") || me.project);

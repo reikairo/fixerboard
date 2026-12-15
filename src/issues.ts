@@ -7,15 +7,15 @@ import { model, rankedSearch, vector } from "./search.ts";
 const summary =
   "id, project, source_id, title, withdrawn, status, component, bug_type, severity, version";
 // Legacy duplicate closures and reopens could leave obsolete project details.
-const collaboration = `,project_priority::text AS project_priority,project_state,
+const collaboration = `,assignee,project_priority::text AS project_priority,project_state,
   CASE WHEN project_state='' THEN '' ELSE project_contact END AS project_contact,
   CASE WHEN resolution='duplicate' THEN '' ELSE fix_revision END AS fix_revision,submission,resolution`;
 const internal =
-  ", verifier, revision, assignee, next_step, iteration_id, guest_visible, updated_at";
+  ", verifier, revision, next_step, iteration_id, guest_visible, updated_at";
 // Only changes visible to the project should invalidate a maintainer's form.
 // The submission number distinguishes repeated submissions of the same commit.
 const projectRevision = `md5(jsonb_build_array(id,title,description,withdrawn,status,component,bug_type,
-  severity,version,project_priority::text,project_state,project_contact,fix_revision,submission,resolution,
+  severity,version,assignee,project_priority::text,project_state,project_contact,fix_revision,submission,resolution,
   (SELECT jsonb_agg(jsonb_build_array(l.url,l.note) ORDER BY l.url)
    FROM tracker_issue_links l WHERE l.issue_id=id))::text)`;
 function viewerFields(viewer: Viewer) {
@@ -130,11 +130,9 @@ export async function listIssues(q: Query, v: Viewer, input: URLSearchParams, id
     version: "version",
   };
   const mine = input.get("view") === "mine" && !projectScoped(v);
-  if (!projectScoped(v)) {
-    fields.iteration = "iteration_id";
-    if (mine) where.push("assignee=" + bind(v.name));
-    else fields.assignee = "assignee";
-  }
+  if (!projectScoped(v)) fields.iteration = "iteration_id";
+  if (mine) where.push("assignee=" + bind(v.name));
+  else if (v.role !== "guest") fields.assignee = "assignee";
   for (const [key, col] of Object.entries(fields)) {
     const term = input.get(key);
     if (term)
@@ -147,7 +145,7 @@ export async function listIssues(q: Query, v: Viewer, input: URLSearchParams, id
   if (state === "withdrawn") where.push("withdrawn");
   else if (state) where.push("NOT withdrawn", "status=" + bind(str(state)));
   else if (mine) where.push("NOT withdrawn", "status IN ('active','deferred')");
-  if (!mine && input.get("free") === "1" && !projectScoped(v))
+  if (!mine && input.get("free") === "1" && v.role !== "guest")
     where.push("assignee IS NULL", "status='open'", "NOT withdrawn");
   if (input.has("severity") && input.get("severity") !== "")
     where.push("severity=" + bind(integer(input.get("severity"), 3, 0)));
@@ -193,9 +191,11 @@ export async function listIssues(q: Query, v: Viewer, input: URLSearchParams, id
       "ROW(split_part(source_id,'-',1),substring(source_id from '[0-9]+$')::numeric,source_id)",
     title: "title",
   };
-  if (!projectScoped(v))
-    Object.assign(sorts, { updated: "updated_at", assignee: "assignee" });
-  if (v.role !== "guest") sorts.priority = ranked ? "eligible.project_priority" : "tracker_issues.project_priority";
+  if (!projectScoped(v)) sorts.updated = "updated_at";
+  if (v.role !== "guest") {
+    sorts.assignee = "assignee";
+    sorts.priority = ranked ? "eligible.project_priority" : "tracker_issues.project_priority";
+  }
   const order = (input.get("sort") || "-severity,source")
     .split(",")
     .slice(0, 5)
@@ -371,7 +371,7 @@ export async function change(q: Query, m: Member | Maintainer, id: number, d: Ro
     await q.rows("UPDATE tracker_issues SET bug_type=$2 WHERE id=$1", [id, value]);
     return { event: await event(q, id, by, "bug_type", "Bug type: " + (old.bug_type || "Unset") + " → " + (value || "Unset"), true) };
   }
-  if (m.role === "maintainer") check(d.action === "comment", "Team access required",403);
+  if (m.role === "maintainer") check(d.action === "comment" || d.action === "assign", "Team access required",403);
   if (d.action === "attachment") {
     const filename = str(d.filename, 180);
     const encoded = str(d.content, 7100000);
@@ -497,12 +497,12 @@ export async function change(q: Query, m: Member | Maintainer, id: number, d: Ro
       message = "In progress";
       break;
     case "assign":
-      check(m.role === "owner", "Owner access required", 403);
+      check(m.role === "owner" || m.role === "maintainer", "Owner or maintainer access required", 403);
       check(!old.withdrawn && status !== "done", "Issue is closed", 409);
-      assignee = str(d.assignee, 100);
-      if (old.assignee === assignee && status === "active") return { ok: true, status, assignee };
-      status = "active";
-      message = "Assigned to: " + assignee;
+      assignee = str(d.assignee, 100, false) || null;
+      if (old.assignee === assignee && (!assignee || status === "active")) return { ok: true, status, assignee };
+      status = assignee ? "active" : "open";
+      message = assignee ? "Assigned to: " + assignee : "Released";
       break;
     case "defer":
     case "release":
@@ -544,7 +544,7 @@ export async function change(q: Query, m: Member | Maintainer, id: number, d: Ro
     "UPDATE tracker_issues SET status=$2,assignee=$3,next_step=$4 WHERE id=$1",
     [id, status, assignee, step],
   );
-  await event(q, id, m.name, "status", message);
+  await event(q, id, by, "status", message);
   return { status, assignee };
 }
 
@@ -632,7 +632,7 @@ export async function previewBatch(q: Query, member: Member | Maintainer, input:
 
 export async function batch(db: Database, m: Member | Maintainer, d: Row) {
   if (m.role === "maintainer") {
-    check((d.action === "setField" && d.field === "bug_type") || ["priority", "take", "question", "link"].includes(d.action), "Team access required", 403);
+    check((d.action === "setField" && d.field === "bug_type") || ["priority", "take", "question", "link", "assign"].includes(d.action), "Team access required", 403);
   } else if (d.action === "classify") return classifyBatch(db, m, d.items);
   const ids = batchIds(d.ids);
   check(

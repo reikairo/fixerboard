@@ -2212,7 +2212,7 @@ try {
   assert.equal((await (await external.request.get(guestSearch)).json()).total, 0);
   assert.equal(
     (
-      await post(external, "batch", { action: "assign", ids: [1], assignee: "X" })
+      await post(external, "batch", { action: "reviewer", ids: [1], name: "X" })
     ).status(),
     403,
   );
@@ -2262,7 +2262,7 @@ try {
   await expect(memberPage.locator("tbody tr")).toHaveCount(2);
   await memberPage.getByRole("button",{name:"Set field…"}).click();
   await expect(memberPage.getByLabel("Field",{exact:true}).locator("option")).toHaveText(
-    ["Project priority","Bug type","Taken up by project","Information requested","GitHub issue or PR"]);
+    ["Project priority","Bug type","Taken up by project","Information requested","GitHub issue or PR","Assignee"]);
   await memberPage.getByLabel("Project priority (blank to clear)").fill("2.75");
   await memberPage.locator("dialog").getByRole("button",{name:"Apply"}).click();
   await expect(memberPage.locator("dialog")).not.toBeVisible();
@@ -2276,6 +2276,22 @@ try {
   await expect(typeDialog.locator("datalist option[value='Incorrect result']")).toHaveCount(1);
   await typeDialog.getByRole("button",{name:"Apply"}).click();
   await expect(memberPage.locator("tbody tr").getByText("Incorrect result",{exact:true})).toHaveCount(2);
+  await memberPage.getByRole("button",{name:"Set field…"}).click();
+  const assignment = memberPage.getByRole("dialog");
+  await assignment.getByLabel("Field", {exact:true}).selectOption("assign");
+  await assignment.getByLabel("Assignee (blank to clear)").fill("QA & support");
+  await assignment.getByRole("button", {name:"Apply"}).click();
+  await expect(memberPage.locator('tbody [data-inline="assignee"] button')).toHaveText(["QA & support", "QA & support"]);
+  const assigneeCell = memberPage.locator('[data-inline="assignee"][data-issue="' + ownId + '"]');
+  const editAssignee = async value => {
+    await assigneeCell.getByRole("button").click();
+    await assigneeCell.getByRole("textbox").fill(value);
+    await assigneeCell.getByRole("textbox").press("Enter");
+    await expect(assigneeCell.getByRole("button")).toHaveText(value || "—");
+    const response = await external.request.get(origin + "/api" + ownPath);
+    assert.equal((await response.json()).issue.assignee, value || null);
+  };
+  await editAssignee("Build <team> / @partner");
   await memberPage.goto(origin + "/?q=Maintainer+verification+flow");
   const cell = id => memberPage.locator('.priority-cell[data-issue="' + id + '"]');
   const firstPriority = cell(ownId), secondPriority = cell(secondId);
@@ -2351,6 +2367,8 @@ try {
   await secondEditor.press("Tab");
   await expect(priorities).toHaveText(["12", "10.5"]);
   await memberPage.goto(origin + ownPath);
+  await expect(assigneeCell.getByRole("button")).toHaveText("Build <team> / @partner");
+  await editAssignee("");
   const typeCell = memberPage.locator('[data-inline="bug_type"]');
   await typeCell.getByRole("button").click();
   await expect(typeCell.locator("datalist option[value='Incorrect result']")).toHaveCount(1);
