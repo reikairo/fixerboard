@@ -701,7 +701,7 @@ details summary {
     padding-top: 22px;
   }
   .detail {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .panel,
   .card {
@@ -983,3 +983,49 @@ select.inline-control[aria-busy] { appearance: none; }
 .trace-panel summary { color: var(--cyan); font-size: 13px; cursor: pointer; }
 .trace-rows { display: grid; margin-top: 8px; gap: 2px; }
 .trace-rows button { text-align: left; border: 0; font-size: 13px; }
+
+.diagram {
+  min-width: 0;
+  max-width: 100%;
+  margin-block: 0.85em;
+  cursor: auto;
+}
+.diagram > button {
+  color: inherit;
+  font: inherit;
+  font-size: 0.85em;
+  padding: 0.25em 0.75em;
+  border: 1px solid #68758b;
+  border-radius: 6px;
+  background: transparent;
+  cursor: pointer;
+  margin-bottom: 0.4em;
+}
+.diagram-view {
+  overflow: auto;
+  background: white;
+  border-radius: 8px;
+  padding: 0.75rem;
+  max-height: 75vh;
+}
+.diagram .diagram-view img {
+  display: block;
+  margin: auto;
+  max-width: none;
+}
+.diagram-error {
+  color: #ffbf8c;
+}
+.diagram [hidden] {
+  display: none;
+}
+
+.diagram-renderer {
+  position: fixed;
+  top: 0;
+  left: -2000px;
+  width: 1280px;
+  height: 800px;
+  border: 0;
+  pointer-events: none;
+}

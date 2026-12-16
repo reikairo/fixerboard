@@ -5,3 +5,4 @@ owner-setup
 *.sealed
 *.log
 /public/app.js
+/public/diagram.js

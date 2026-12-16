@@ -1,3 +1,4 @@
+import { sample, checkDiagrams } from "./diagrams.mjs";
 import { backlog, saveVectors } from "../src/search.ts";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
@@ -868,6 +869,13 @@ async function checkDraftAndImport(owner, origin, db) {
     assert.equal(issue.version, "v4");
     assert.equal(issue.title, row.title);
   }
+
+  await db.rows("UPDATE tracker_issues SET description=$1 WHERE id=$2", [sample, original.id]);
+  await page.goto(origin + "/issues/" + original.id);
+  await checkDiagrams(page, cell);
+  await cell.locator("strong").click();
+  await expect(input).toHaveValue(sample);
+  await input.press("Escape");
 
   // Escape dismisses the creating form while the response is still in flight.
   await page.goto(origin + "/?project=Workbench&q=WORK2-47");

@@ -1199,7 +1199,7 @@ function bindFields(root, rows) {
     const key = cell.dataset.inline;
     const button = cell.firstElementChild;
     button.onclick = event => {
-      if (event.target.closest("a") || (key === "description" && !window.getSelection().isCollapsed)) return;
+      if (event.target.closest("a, .diagram") || (key === "description" && !window.getSelection().isCollapsed)) return;
       editField(cell, button, r, key);
     };
     if (button.matches('[role="button"]')) button.onkeydown = event => {

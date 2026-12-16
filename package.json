@@ -18,7 +18,8 @@
   "dependencies": {
     "@simplewebauthn/server": "^14.2.0",
     "csv-parse": "7.0.3",
-    "markdown-it": "^15.0.3",
+    "markdown-it": "15.1.0",
+    "mermaid": "12.4.1",
     "postgres": "^4.3.0"
   },
   "devDependencies": {

@@ -79,6 +79,9 @@ export type Config = {
 };
 const htmlAsset = { file: "index.html", mime: "text/html; charset=utf-8" };
 const staticAssets = new Map([
+  ["/diagram.html", { file: "diagram.html", mime: "text/html" }],
+  ["/diagram.js", { file: "diagram.js", mime: "text/javascript" }],
+  ["/diagrams.js", { file: "diagrams.js", mime: "text/javascript" }],
   ["/app.js", { file: "app.js", mime: "text/javascript; charset=utf-8" }],
   ["/style.css", { file: "style.css", mime: "text/css; charset=utf-8" }],
   ["/fixerboard.png", { file: "fixerboard.png", mime: "image/png" }],
@@ -112,7 +115,7 @@ export function server(db: Database, config: Config) {
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader(
       "Content-Security-Policy",
-      "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'",
+      "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' blob:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'",
     );
     try {
       const url = new URL(req.url || "/", config.origin);
@@ -141,6 +144,12 @@ export function server(db: Database, config: Config) {
           /^\/(issues|iterations)\/\d+$/.test(path);
         const asset = staticAsset ?? (shell ? htmlAsset : undefined);
         if (asset) {
+          if (path === "/diagram.html") {
+            res.setHeader(
+              "Content-Security-Policy",
+              "sandbox allow-scripts; default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
+            );
+          }
           const content = await readFile(
             new URL("../public/" + asset.file, import.meta.url),
           );

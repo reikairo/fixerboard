@@ -98,6 +98,23 @@ A conflicting claim returns HTTP 409 and identifies the existing assignee. Owner
 
 When you use browser history to leave an issue, reopening **Comment** on that issue restores the draft and its guest visibility. If a save fails after you dismiss the form, the page shows the error and lets you recover the comment the same way. Review the latest issue before sending it again. Drafts stay in memory until you reload or leave the board. Cancel or Escape discards an unsent comment.
 
+### Markdown and diagrams
+
+Issue descriptions, comments and saved GitHub discussions support Markdown.
+Editing a description preserves the original diagram source.
+
+Use a fenced code block labelled `mermaid` to display a diagram.
+
+```mermaid
+flowchart LR
+  Request --> Queue --> Result
+```
+
+Diagrams render locally in a sandboxed browser frame. Use the button above
+a diagram to switch between the drawing and its source. Wide diagrams scroll
+horizontally. Invalid diagrams, front matter, configuration directives and
+diagrams exceeding the renderer limits stay readable as code.
+
 ### Work with a selection
 
 Select issue checkboxes across pages and filters. Switching between **Show selected** and **Back to list** or removing a selected issue keeps unfinished search text in the input. Submit the search to apply it. The list and checkboxes work even if the browser cannot save filter preferences. **List IDs** displays the whole selection, one ID per line, with a copy button. **Select by IDs…** accepts these keys or numeric issue IDs, separated by whitespace, commas or semicolons. Replace the selection or add to it. The board opens the selected issues together. Matching issues are selected even when other keys fail. The result lists missing IDs, IDs without access and ambiguous IDs separately. If nothing matches, the previous selection stays intact. If a source key appears in multiple visible projects, **List IDs** supplies the unique numeric ID with a `#` prefix. Guests can use both directions within their shared project.

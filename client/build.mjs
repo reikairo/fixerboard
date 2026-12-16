@@ -24,3 +24,4 @@ const bundle = new URL("../public/app.js", import.meta.url);
 const temporary = new URL("./.app-" + process.pid + ".tmp", bundle);
 await writeFile(temporary, notices.join("") + parser.replace(/^\/\/# sourceMappingURL=.*$/m, "") + "\n;\n" + app);
 await rename(temporary, bundle);
+await import("./diagram-build.mjs");
