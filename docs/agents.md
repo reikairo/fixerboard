@@ -4,6 +4,10 @@ Use the signed client from the FixerBoard checkout on an enrolled machine. The o
 
 ### Read before writing
 
+Use `GET /api/issues?project_state=review&sort=project_state` to list the verification queue by stage. Filter by `project_state=github` for upstream closures or `project_state=submitted` for submitted fixes. Search the displayed `project_work` with `q`. The underlying `project_state` changes only through the project workflow.
+
+Read `issue.github_closures` on the card. A closure supplies a URL, date and optional reason. Verify the original scenario before submitting a fix. To dismiss a closure, the owner or assigned reviewer posts `action: "keepOpen"` with the observed `url`, `closed_at`, card `revision` and a `note`. This leaves any submitted fix in review.
+
 ```sh
 node agent/request.ts GET /api/me
 node agent/request.ts GET /api/projects

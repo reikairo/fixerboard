@@ -59,7 +59,12 @@ let displayedUrl = location.href, displayedState = history.state;
 const authorized = () => me && (me.role === "owner" || me.role === "agent");
 const collaborator = () => me && me.role !== "guest";
 const canAssign = () => me.role === "owner" || me.role === "maintainer";
-const projectStates = {active:"In progress", question:"Information requested", review:"Awaiting verification", returned:"Returned for work", verified:"Verified"};
+const projectStates = {
+  active: "In progress", question: "Information requested",
+  review: "Verification queue", submitted: "Awaiting verification",
+  github: "Closed on GitHub", returned: "Returned for work",
+  verified: "Verified",
+};
 let inviteToken;
 function recordLocation() {
   displayedUrl = location.href;
@@ -463,6 +468,7 @@ async function load() {
 }
 const sortFields = {
   priority: "Project priority",
+  project_state: "Stage",
   source: "ID",
   title: "Title",
   severity: "Severity",
@@ -636,7 +642,7 @@ function list({ params, key, result, catalog, components }) {
   }
   const form =
     select("project", "Project", projectOptions(), params.get("project"), true) +
-    (collaborator() ? select("project_state","Project work",Object.entries(projectStates),params.get("project_state"),true) : "") +
+    (collaborator() ? select("project_state","Stage",Object.entries(projectStates),params.get("project_state"),true) : "") +
     select("component", "Component", componentOptions(components, params.get("component")), params.get("component"), true) +
     '<label class="search">Search<input name="q" type="search" placeholder="ID, description, or component…" value="' +
     esc(params.get("q")) +
@@ -672,7 +678,7 @@ function list({ params, key, result, catalog, components }) {
     (collaborator() ? checkbox("free", "Unassigned only", params.get("free") === "1") : "");
   const sortOrder = query => (query.get("sort") || "").split(",").filter(Boolean);
   const sortOpt = Object.entries(sortFields)
-    .filter(([k]) => collaborator() || !["priority", "assignee"].includes(k))
+    .filter(([k]) => collaborator() || !["priority", "assignee", "project_state"].includes(k))
     .filter(([k]) => authorized() || k !== "updated")
     .flatMap(([k, v]) => [
       [k, v + " ↑"],
@@ -693,6 +699,7 @@ function list({ params, key, result, catalog, components }) {
     sortHeading(["severity", "Severity"]) +
     (collaborator() ? sortHeading(["priority", "Project<br>priority"]) : "") +
     sortHeading(["status", "Status"]) +
+    (collaborator() ? sortHeading(["project_state", "Stage"]) : "") +
     (collaborator() ? sortHeading(["assignee", "Assignee"]) : "") +
     sortHeading(["version", "Version"]) + "</tr>";
   updateListNav();
@@ -1123,6 +1130,7 @@ function issueRows(rows) {
         '">' +
         esc(issueStatus(r)) +
         "</span></td>" +
+        (collaborator() ? '<td class="project-work">' + workLabels(r) + "</td>" : "") +
         (collaborator()
           ? "<td>" +
             issueValue(r, "assignee") +
@@ -1844,17 +1852,27 @@ function renderIssue(data) {
     "</aside></div>";
   bindFields(app, [r]);
 }
+function workLabels(r) {
+  if (!r.project_work) return "—";
+  return r.project_work.split(" · ").map(label =>
+    '<span class="badge' + (label === "Closed on GitHub" || label === "Awaiting verification" ? " pending" : "") +
+    '">' + esc(label) + "</span>").join(" ");
+}
 function projectWork(r) {
   if (!collaborator()) return "";
   const open = !r.withdrawn && r.status !== "done";
   const reviewer =
     me.role === "owner" || (authorized() && me.name === r.verifier);
   const info = [
-    projectStates[r.project_state],
     r.project_contact,
     r.fix_revision,
-    r.resolution === "duplicate" ? "Duplicate" : "",
   ].filter(Boolean);
+  const closures = (r.github_closures || []).map((c, index) =>
+    '<article class="history"><a rel="noreferrer" href="' + esc(c.url) + '">' +
+    esc(c.url.slice("https://github.com/".length)) + '</a> · Closed ' + esc(stamp(c.closed_at)) +
+    (c.reason ? " · " + esc(c.reason.replaceAll("_", " ")) : "") +
+    (reviewer ? '<p>' + btn("Keep open", "keepOpen:" + index) + '</p>' : "") +
+    "</article>").join("");
   const actions = [];
   if (open) {
     if (r.project_state !== "review")
@@ -1880,6 +1898,9 @@ function projectWork(r) {
   }
   return (
     '<h2>Project work</h2><section class="card"><p>' +
+    workLabels(r) + "</p>" + closures +
+    (closures ? '<p class="meta">Check the original report before closing. A GitHub closure alone does not verify a fix.</p>' : "") +
+    "<p>" +
     esc(info.join(" · ")) +
     "</p><p>Project priority: " +
     issueValue(r, "project_priority") + "</p>" +
@@ -2276,6 +2297,16 @@ async function route(action) {
       "Send",
       (d) => mutate(key, d),
     );
+  if (key === "keepOpen") {
+    const { url, closed_at } = issue.github_closures[Number(arg)];
+    return modal(
+      "Keep this issue open",
+      "<p>Dismiss this closure of " + esc(url) + " for this card only. Submitted fixes stay in review.</p>" +
+        area("note", "Why does this report still need work?"),
+      "Keep open",
+      (d) => mutate("keepOpen", { ...d, url, closed_at }),
+    );
+  }
   if (key === "submit")
     return modal(
       "Submit fix for verification",

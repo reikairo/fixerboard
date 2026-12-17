@@ -442,6 +442,14 @@ tbody tr:last-child td {
   background: #2b283a;
   color: #c3bcd9;
 }
+.badge.pending {
+  color: #ffe3a9;
+  background: #42311a;
+}
+.project-work .badge {
+  margin-block: 2px;
+  hyphens: auto;
+}
 .danger {
   color: #ffb4d4;
 }
@@ -782,14 +790,19 @@ th .column-sort:only-child {
 .issue-table {
   /* Reserve room for the title and checkbox before sharing space among the other fields. */
   --field-space: max(0px, calc(100cqw - 18rem));
-  --column-padding: clamp(2px, calc(2cqw - 10px), 12px);
+  --column-padding: clamp(1px, calc(3cqw - 20px), 12px);
 }
 .issue-table :is(th, td),
 .issue-table .column-sort:only-child {
   padding-inline: var(--column-padding);
 }
 .issue-table th:has(.column-sort:only-child) { padding: 0; }
-.issue-table th { white-space: normal; }
+.issue-table th { white-space: normal; font-size: clamp(11px, 1.55cqw, 12px); }
+@container (max-width: 620px) {
+  .issue-table .badge { padding-inline: 3px; }
+  .issue-table .column-sort { letter-spacing: -.02em; }
+  .issue-table input[type="checkbox"] { margin-inline: 0; }
+}
 .issue-table td { overflow-wrap: anywhere; }
 .issue-table .badge:not(.open) { white-space: normal; }
 .issue-table .inline-value { max-width: 100%; padding-inline: 0; }
@@ -815,6 +828,7 @@ th .column-sort:only-child {
 .issue-table th:has(> [data-sort="severity"]),
 .issue-table th:has(> [data-sort="priority"]) { width: calc(.08 * var(--field-space)); }
 .issue-table th:has(> [data-sort="status"]) { width: calc(.095 * var(--field-space)); }
+.issue-table th:has(> [data-sort="project_state"]) { width: calc(.115 * var(--field-space)); }
 .issue-table th:has(> [data-sort="assignee"]) { width: calc(.15 * var(--field-space)); }
 .issue-table th:has(> [data-sort="version"]) { width: calc(.125 * var(--field-space)); }
 .issue-table input[type="checkbox"] {

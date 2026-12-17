@@ -3,6 +3,7 @@ import { openDatabase, migrate } from "./db.ts";
 import { server } from "./http.ts";
 import { semanticService } from "./encoder.ts";
 import { statistics } from "./statistics.ts";
+import { monitorGitHub } from "./github-monitor.ts";
 
 function configuredOrigin(value: string): string {
   const url = new URL(value);
@@ -31,6 +32,7 @@ const db = await openDatabase();
 await migrate(db);
 const stats = statistics(db);
 stats.start();
+const stopGitHub = process.env.FIXERBOARD_GITHUB_MONITOR === "off" ? null : monitorGitHub(db);
 const semantic = process.env.FIXERBOARD_EMBEDDING_SOCKET
   ? semanticService(db, process.env.FIXERBOARD_PYTHON || "python3", process.env.FIXERBOARD_EMBEDDING_SOCKET, stats)
   : undefined;
@@ -40,6 +42,7 @@ web.listen(port, "127.0.0.1", () =>
   console.log("FixerBoard: " + origin),
 );
 async function stop() {
+  await stopGitHub?.();
   semantic?.close();
   await new Promise<void>((resolve) => web.close(() => resolve()));
   await stats.close().catch(() => console.error("Could not flush final statistics."));

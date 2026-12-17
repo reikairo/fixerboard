@@ -1198,3 +1198,88 @@ test("PostgreSQL restores JIT on the same connection after search success and fa
       assert.deepEqual((await database.transaction(q => q.rows(probe)))[0], initial);
     } finally { await database.close(); }
   });
+
+test("GitHub closures flag the verification queue independently of submitted fixes", async () => {
+  const { pollGitHub } = await import("../src/github-monitor.ts");
+  const url = "https://github.com/example/demo/issues/57";
+  const a = (await create("Imported report")).id;
+  const b = (await create("Linked report")).id;
+  const c = (await create("Hidden snapshot")).id;
+  const maint = { role:"maintainer", name:"Maintainer", project, id:1 };
+  const ids = [a,b,c];
+  await act(one,a,"setField",{field:"description",value:
+    "See https://github.com/example/demo/issues/23\n[Original Demo issue #57](" + url + ")"});
+  await act(one,b,"link",{url});
+  await act(one,b,"link",{url:"https://github.com/example/demo/pull/88"});
+  await act(one,b,"submit",{fix_revision:"v3",note:"Retest"});
+  await act(owner,a,"reviewer",{name:one.name});
+  await db.rows(`INSERT INTO tracker_snapshots(issue_id,url,payload,publicly_readable)
+    VALUES($1,$2,'{"state":"link"}',false)`,[c,url]);
+  await db.rows(`INSERT INTO tracker_github_status(url) SELECT DISTINCT url FROM tracker_github_sources
+    WHERE url<>$1 ON CONFLICT DO NOTHING`,[url]);
+  const before = (await detail(db,owner,b)).issue;
+  const list = async (who, filters) => (await listIssues(db,who,new URLSearchParams(filters),ids,
+    async () => [1,...Array(2559).fill(0)])).rows;
+  const queue = async who => (await list(who,{project_state:"review",sort:"id"})).map(r=>r.id);
+  assert.deepEqual(await queue(owner),[b]);
+  const signal = new AbortController().signal;
+  const first = "2026-02-13T11:10:00Z", second = "2026-02-14T12:00:00Z";
+  const closed = {number:57,state:"closed",closed_at:first,state_reason:"not_planned"};
+  async function poll(body, status=200, headers={}) {
+    await db.rows("UPDATE tracker_github_status SET checked_at=now()-interval '2 hours' WHERE url=$1",[url]);
+    let calls = 0;
+    const delay = await pollGitHub(db,signal,async (path,opts) => {
+      calls++;
+      assert.equal(path,"https://api.github.com/repos/example/demo/issues/57");
+      assert.equal(opts.redirect,"error");
+      assert(!new Headers(opts.headers).has("authorization"));
+      return Response.json(body,{status,headers});
+    });
+    assert.equal(calls,1);
+    return delay;
+  }
+  await poll({...closed,pull_request:{}});
+  assert.deepEqual(await queue(owner),[b]);
+  await poll(closed);
+  await poll(closed);
+  assert.deepEqual(await queue(owner),ids);
+  assert.deepEqual(await queue(maint),[a,b]);
+  assert.deepEqual((await list(owner,{project_state:"submitted"})).map(r=>r.id),[b]);
+  const current = (await detail(db,owner,b)).issue;
+  assert.equal(current.project_work,"Closed on GitHub · Awaiting verification");
+  assert.deepEqual(current.github_closures,[{url,closed_at:first,reason:"not_planned"}]);
+  for (const field of ["status","project_state","fix_revision","submission","assignee","revision"])
+    assert.equal(current[field],before[field]);
+  assert.equal((await detail(db,owner,a)).issue.status,"open");
+  assert.equal((await detail(db,guest,a)).issue.project_work,undefined);
+  assert.equal((await detail(db,guest,a)).issue.github_closures,undefined);
+  assert.deepEqual(await list(guest,{q:"Closed on GitHub"}),[]);
+  await assert.rejects(list(guest,{sort:"project_state"}));
+  for (const mode of ["text","combined"]) {
+    const find = (sort) => list(maint,{q:"closed ON github",mode,sort});
+    assert.deepEqual((await find("project_state")).map(r=>r.id),[a,b]);
+    assert.deepEqual((await find("-project_state")).map(r=>r.id),[b,a]);
+  }
+  assert.equal(await poll({},429,{"retry-after":"180"}),180000);
+  await poll({},404);
+  assert.deepEqual(await queue(owner),ids);
+  const decision = {url,closed_at:first,note:"Reproduced on current version"};
+  await assert.rejects(act(two,a,"keepOpen",decision),{status:403});
+  await assert.rejects(act(maint,a,"keepOpen",decision),{status:403});
+  await act(one,a,"keepOpen",decision);
+  await poll(closed);
+  assert.deepEqual(await queue(owner),[b,c]);
+  await poll({state:"open",number:57});
+  assert.deepEqual(await queue(owner),[b]);
+  await poll({...closed,closed_at:second});
+  await assert.rejects(act(one,a,"keepOpen",decision),{status:409});
+  assert.deepEqual(await queue(owner),ids);
+  await act(one,b,"unlink",{url});
+  assert.equal((await detail(db,owner,b)).issue.project_work,"Awaiting verification");
+  await act(owner,b,"done",{submission:1,fix_revision:"v3",note:"Verified"});
+  await act(one,b,"link",{url});
+  await db.rows("UPDATE tracker_issues SET withdrawn=true WHERE id=$1",[c]);
+  assert.deepEqual(await queue(owner),[a]);
+  await act(one,a,"setField",{field:"description",value:"[Original Demo issue #58](" + url + ")"});
+  assert.deepEqual(await queue(owner),[]);
+});

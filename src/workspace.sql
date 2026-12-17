@@ -138,3 +138,39 @@ CREATE TABLE IF NOT EXISTS tracker_search_traces (
   FOREIGN KEY(minute, sample_id) REFERENCES tracker_statistics ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS tracker_traces_longest ON tracker_search_traces(duration_us DESC, id);
+
+-- Imported reports use a labelled original issue. Ignore incidental links in prose.
+ALTER TABLE tracker_issues ADD COLUMN IF NOT EXISTS original_github_issue text
+  GENERATED ALWAYS AS (lower((regexp_match(description,
+    $pattern$\[Original (?:[a-zA-Z0-9_.-]+ )?issue #([1-9][0-9]*)\]\((https://github[.]com/[a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+/issues/\1)/?\)$pattern$, 'i'))[2])) STORED;
+
+CREATE TABLE IF NOT EXISTS tracker_github_status (
+  url text PRIMARY KEY,
+  checked_at timestamptz NOT NULL DEFAULT now(),
+  closed_at text,
+  reason text
+);
+CREATE TABLE IF NOT EXISTS tracker_github_dismissals (
+  issue_id bigint NOT NULL REFERENCES tracker_issues ON DELETE CASCADE,
+  url text NOT NULL,
+  closed_at text NOT NULL,
+  PRIMARY KEY (issue_id, url)
+);
+
+CREATE OR REPLACE VIEW tracker_github_sources AS
+  SELECT issue_id, url, true AS shared FROM tracker_issue_links WHERE url LIKE '%/issues/%'
+  UNION ALL
+  SELECT issue_id, url, guest_visible FROM tracker_snapshots
+    WHERE publicly_readable OR payload->>'state'='link'
+  UNION ALL
+  SELECT id, original_github_issue, true FROM tracker_issues WHERE original_github_issue IS NOT NULL;
+
+CREATE OR REPLACE VIEW tracker_github_pending AS
+  SELECT s.issue_id, s.url, g.closed_at, g.reason, bool_or(s.shared) AS shared
+  FROM tracker_github_sources s
+  JOIN tracker_issues i ON i.id=s.issue_id
+  JOIN tracker_github_status g ON g.url=s.url
+  WHERE NOT i.withdrawn AND i.status<>'done' AND g.closed_at IS NOT NULL
+    AND NOT EXISTS (SELECT 1 FROM tracker_github_dismissals d WHERE d.issue_id=s.issue_id
+                    AND d.url=s.url AND d.closed_at=g.closed_at)
+  GROUP BY s.issue_id, s.url, g.closed_at, g.reason;

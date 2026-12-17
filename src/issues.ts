@@ -12,6 +12,22 @@ const collaboration = `,assignee,project_priority::text AS project_priority,proj
   CASE WHEN resolution='duplicate' THEN '' ELSE fix_revision END AS fix_revision,submission,resolution`;
 const internal =
   ", verifier, revision, next_step, iteration_id, guest_visible, updated_at";
+// The same expression drives the displayed column, lexical search and ordering,
+// including ranked queries that use the eligible issues as their source.
+function githubReview(v: Viewer) {
+  return "(id IN (SELECT issue_id FROM tracker_github_pending" +
+    (v.role === "maintainer" ? " WHERE shared" : "") + "))";
+}
+function projectWork(v: Viewer) {
+  return `NULLIF(concat_ws(' · ',
+    CASE WHEN ${githubReview(v)} THEN 'Closed on GitHub' END,
+    CASE WHEN resolution='duplicate' THEN NULL
+      WHEN project_state='active' THEN 'In progress'
+      WHEN project_state='question' THEN 'Information requested'
+      WHEN project_state='review' THEN 'Awaiting verification'
+      WHEN project_state='returned' THEN 'Returned for work'
+      WHEN project_state='verified' THEN 'Verified' END), '')`;
+}
 // Only changes visible to the project should invalidate a maintainer's form.
 // The submission number distinguishes repeated submissions of the same commit.
 const projectRevision = `md5(jsonb_build_array(id,title,description,withdrawn,status,component,bug_type,
@@ -20,7 +36,8 @@ const projectRevision = `md5(jsonb_build_array(id,title,description,withdrawn,st
    FROM tracker_issue_links l WHERE l.issue_id=id))::text)`;
 function viewerFields(viewer: Viewer) {
   if (viewer.role === "guest") return "";
-  return collaboration + (viewer.role === "maintainer" ? ", " + projectRevision + " AS revision" : internal);
+  return collaboration + ", " + projectWork(viewer) + " AS project_work" +
+    (viewer.role === "maintainer" ? ", " + projectRevision + " AS revision" : internal);
 }
 export async function event(
   q: Query,
@@ -140,7 +157,12 @@ export async function listIssues(q: Query, v: Viewer, input: URLSearchParams, id
         col + "=" + bind(key === "iteration" ? integer(term) : str(term)),
       );
   }
-  if (v.role !== "guest" && input.get("project_state")) where.push("project_state=" + bind(str(input.get("project_state"))));
+  const stage = input.get("project_state");
+  if (v.role !== "guest" && stage) {
+    if (stage === "review") where.push("(project_state='review' OR " + githubReview(v) + ")");
+    else if (stage === "github") where.push(githubReview(v));
+    else where.push("project_state=" + bind(stage === "submitted" ? "review" : str(stage)));
+  }
   const state = input.get("status");
   if (state === "withdrawn") where.push("withdrawn");
   else if (state) where.push("NOT withdrawn", "status=" + bind(str(state)));
@@ -158,6 +180,7 @@ export async function listIssues(q: Query, v: Viewer, input: URLSearchParams, id
     ref = bind(str(term, 500));
     // Only collaborators see current links and fix revisions on the card.
     const projectMatch = v.role === "guest" ? "" : `
+      strpos(lower(${projectWork(v)}),lower(${ref}))>0 OR
       (resolution <> 'duplicate' AND strpos(lower(fix_revision),lower(${ref}))>0)
       OR EXISTS (SELECT 1 FROM tracker_issue_links l WHERE l.issue_id=tracker_issues.id
         AND (strpos(lower(l.url),lower(${ref}))>0 OR strpos(lower(l.note),lower(${ref}))>0)) OR `;
@@ -194,6 +217,7 @@ export async function listIssues(q: Query, v: Viewer, input: URLSearchParams, id
   if (!projectScoped(v)) sorts.updated = "updated_at";
   if (v.role !== "guest") {
     sorts.assignee = "assignee";
+    sorts.project_state = "project_work";
     sorts.priority = ranked ? "eligible.project_priority" : "tracker_issues.project_priority";
   }
   const order = (input.get("sort") || "-severity,source")
@@ -265,6 +289,10 @@ export async function detail(q: Query, v: Viewer, id: number) {
     [id],
   );
   const links = v.role === "guest" ? [] : await q.rows("SELECT url,note FROM tracker_issue_links WHERE issue_id=$1 ORDER BY url", [id]);
+  if (v.role !== "guest")
+    issue.github_closures = await q.rows(
+      "SELECT url,closed_at,reason FROM tracker_github_pending WHERE issue_id=$1" +
+      (guest ? " AND shared" : "") + " ORDER BY url", [id]);
   return { issue, history, snapshots, links };
 }
 // Browsers normalize textarea line endings. Keep untouched imports byte-for-byte,
@@ -343,6 +371,18 @@ export async function change(q: Query, m: Member | Maintainer, id: number, d: Ro
   }
   const old = await lockIssue(q, m, id, d.revision);
   const by = m.role === "maintainer" ? m.name + " (project maintainer)" : m.name;
+  if (d.action === "keepOpen") {
+    check(m.role === "owner" || (m.role === "agent" && m.name === old.verifier), "Reviewer access required", 403);
+    const note = str(d.note, 3000);
+    const [saved] = await q.rows(
+      `INSERT INTO tracker_github_dismissals(issue_id,url,closed_at)
+       SELECT issue_id,url,closed_at FROM tracker_github_pending
+       WHERE issue_id=$1 AND url=$2 AND closed_at=$3
+       ON CONFLICT(issue_id,url) DO UPDATE SET closed_at=excluded.closed_at RETURNING url`,
+      [id, str(d.url, 500), str(d.closed_at)]);
+    check(saved, "This closure has changed. Refresh the issue.", 409);
+    return { event: await event(q,id,by,"keepOpen","Kept open after " + saved.url + " closed: " + note) };
+  }
   if (d.action === "priority") {
     const raw = d.priority;
     const next =

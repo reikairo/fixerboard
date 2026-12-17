@@ -1425,7 +1425,8 @@ try {
       assert(layout.overflow <= 1, "Issue columns overflow at " + width);
       assert.deepEqual(layout.clippedHeadings, [], "Clipped issue headings at " + width);
     }
-    if (width === 390) assert(layout.tableWidth - layout.titleMinimum <= 410, "Other compact columns widened");
+    if (width === 390) assert(layout.tableWidth - layout.titleMinimum <= 410,
+      "Other compact columns widened to " + (layout.tableWidth - layout.titleMinimum));
     gutters.set(width, layout.gutter);
     titleShares.set(width, layout.titleShare);
   }
@@ -2401,6 +2402,23 @@ try {
   await expect(
     memberPage.getByRole("link", { name: "example/engine/issues/77" }),
   ).toBeVisible();
+  await db.rows(`INSERT INTO tracker_github_status(url, closed_at, reason)
+    VALUES('https://github.com/example/engine/issues/77','2026-01-01T12:00:00Z','not_planned')`);
+  await manager.goto(origin + "/?project_state=review");
+  await expect(manager.locator(".project-work")).toHaveText("Closed on GitHub");
+  await manager.getByRole("button", { name: "Sort by Stage" }).first().click();
+  await expect(manager).toHaveURL(/sort=project_state/);
+  await manager.getByRole("searchbox").fill("closed on github");
+  await manager.getByRole("searchbox").press("Enter");
+  await expect(manager).toHaveURL(/q=closed\+on\+github/);
+  await manager.getByRole("link", { name: "Maintainer verification flow" }).click();
+  await expect(manager.getByText(/Closed .*not planned/).first()).toBeVisible();
+  await manager.getByRole("button", { name: "Keep open" }).click();
+  await manager.getByLabel("Why does this report still need work?").fill("Still reproducible.");
+  await manager.getByRole("dialog").getByRole("button", { name: "Keep open" }).click();
+  await expect(manager.getByText(/Kept open after .*Still reproducible/)).toBeVisible();
+  await expect(manager.getByRole("button", { name: "Keep open" })).toHaveCount(0);
+  await memberPage.reload();
   await memberPage
     .getByRole("button", { name: "Submit fix for verification" })
     .click();

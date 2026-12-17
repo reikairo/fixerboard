@@ -28,4 +28,8 @@ Owners and project maintainers can edit **Assignee** in the list or on a card. U
 
 ### Verify a fix
 
+Sort by **Stage**, select a stage in the filters, or search for its displayed text. **Verification queue** includes submitted fixes and reports marked **Closed on GitHub**. A report can show both. The GitHub marker applies even if the upstream issue closed without a fix. Check the linked issue, its closing reason and the original scenario.
+
+If the problem persists, the owner or assigned reviewer can choose **Keep open** and explain why. This clears only that closure on this card. A later closure after reopening can bring it back. If you find a fix, submit its revision for verification.
+
 Use **Submit fix for verification** with the exact revision and a note explaining how to test it. If the fix changes, use **Replace submission**. In [Verification queue](/?project_state=review), the owner or assigned reviewer checks that submission. Choose **Verify and close** with the result, or **Return for work** with the remaining steps. Use **Close as duplicate** only when you can identify the original issue and explain the match.

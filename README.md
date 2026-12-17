@@ -48,6 +48,7 @@ Use Node.js 24 or later. Give FixerBoard its own PostgreSQL database and role. T
 | FIXERBOARD_OWNER | Display name of the owner, default Owner |
 | FIXERBOARD_MACHINES | Optional absolute path to JSON mapping trusted machine IDs to PEM public keys |
 | GITHUB_READ_TOKEN | Optional fine-grained read-only token for repositories the owner may import |
+| FIXERBOARD_GITHUB_MONITOR | Set to `off` to disable background GitHub issue status checks |
 
 Place the setup code in the private file named by `FIXERBOARD_BOOTSTRAP_FILE` (generate it with `openssl rand -hex 32`). From the checkout, install the runtime dependencies and start the server with the environment file:
 
@@ -72,7 +73,13 @@ The install step assembles the browser script locally. Run `npm run build:web` a
 
 The owner can create several separately revocable read-only URLs per project. New cards, including imported cards, are visible to guests of their project by default. The owner can choose **Hide from guests** on an individual card. New comments and attachments are visible to guests when the card is shared. Clear the guest visibility checkbox when adding a team-only comment or file. API clients can set `visible` to `false` for the same effect. The guest view searches only guest-visible content. Copying a link gives its holder read access until revoked. Link tokens travel in the URL fragment and are exchanged for an HTTP-only cookie.
 
-Save a GitHub issue as a link or fetch a local snapshot of its description and discussion. Reading the card uses local data. Fetching and refreshing are explicit actions. Anonymous GitHub reads establish whether the source is public at fetch time. A private GitHub token can be used only by the owner. Public snapshots can appear on guest-visible cards. Private snapshots stay internal. An upstream visibility change can only be discovered on refresh.
+Save a GitHub issue as a link or fetch a local snapshot of its description and discussion. Reading the card uses local data. Refreshing snapshot contents requires an explicit action. Anonymous GitHub reads establish whether the source is public at fetch time. A private GitHub token can be used only by the owner. Public snapshots can appear on guest-visible cards. Private snapshots stay internal.
+
+### GitHub closure checks
+
+The server checks public GitHub issues linked to open reports, including existing links, public snapshots and imported Markdown references such as `[Original Engine issue #42](https://github.com/example/engine/issues/42)`. The number in the label must match the URL. A GitHub closure adds the report to **Verification queue** without changing its status, assignment or submitted fix. Reopening the GitHub issue removes that signal. Pull requests, incidental mentions, completed reports and withdrawn reports are excluded.
+
+Checks use anonymous requests to api.github.com. They send the repository and issue number, never the report text or the owner's import token. Each distinct URL costs one request. The server checks for due work every minute, prioritizes unchecked links, revisits each URL after at least an hour and backs off at the GitHub rate limit. Large queues can take several hours. Failed reads preserve the last known state. The monitor does not refresh saved discussions or their visibility.
 
 ## Agent access
 
