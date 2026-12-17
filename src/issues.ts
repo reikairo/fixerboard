@@ -7,7 +7,7 @@ import { model, rankedSearch, vector } from "./search.ts";
 const summary =
   "id, project, source_id, title, withdrawn, status, component, bug_type, severity, version";
 // Legacy duplicate closures and reopens could leave obsolete project details.
-const collaboration = `,assignee,project_priority::text AS project_priority,project_state,
+const collaboration = `,
   CASE WHEN project_state='' THEN '' ELSE project_contact END AS project_contact,
   CASE WHEN resolution='duplicate' THEN '' ELSE fix_revision END AS fix_revision,submission,resolution`;
 const internal =
@@ -16,7 +16,7 @@ const internal =
 // including ranked queries that use the eligible issues as their source.
 function githubReview(v: Viewer) {
   return "(id IN (SELECT issue_id FROM tracker_github_pending" +
-    (v.role === "maintainer" ? " WHERE shared" : "") + "))";
+    (projectScoped(v) ? " WHERE shared" : "") + "))";
 }
 function projectWork(v: Viewer) {
   return `NULLIF(concat_ws(' · ',
@@ -35,8 +35,10 @@ const projectRevision = `md5(jsonb_build_array(id,title,description,withdrawn,st
   (SELECT jsonb_agg(jsonb_build_array(l.url,l.note) ORDER BY l.url)
    FROM tracker_issue_links l WHERE l.issue_id=id))::text)`;
 function viewerFields(viewer: Viewer) {
-  if (viewer.role === "guest") return "";
-  return collaboration + ", " + projectWork(viewer) + " AS project_work" +
+  const columns = ",assignee,project_priority::text AS project_priority,project_state," +
+    projectWork(viewer) + " AS project_work";
+  if (viewer.role === "guest") return columns;
+  return columns + collaboration +
     (viewer.role === "maintainer" ? ", " + projectRevision + " AS revision" : internal);
 }
 export async function event(
@@ -149,7 +151,7 @@ export async function listIssues(q: Query, v: Viewer, input: URLSearchParams, id
   const mine = input.get("view") === "mine" && !projectScoped(v);
   if (!projectScoped(v)) fields.iteration = "iteration_id";
   if (mine) where.push("assignee=" + bind(v.name));
-  else if (v.role !== "guest") fields.assignee = "assignee";
+  else fields.assignee = "assignee";
   for (const [key, col] of Object.entries(fields)) {
     const term = input.get(key);
     if (term)
@@ -158,7 +160,7 @@ export async function listIssues(q: Query, v: Viewer, input: URLSearchParams, id
       );
   }
   const stage = input.get("project_state");
-  if (v.role !== "guest" && stage) {
+  if (stage) {
     if (stage === "review") where.push("(project_state='review' OR " + githubReview(v) + ")");
     else if (stage === "github") where.push(githubReview(v));
     else where.push("project_state=" + bind(stage === "submitted" ? "review" : str(stage)));
@@ -167,7 +169,7 @@ export async function listIssues(q: Query, v: Viewer, input: URLSearchParams, id
   if (state === "withdrawn") where.push("withdrawn");
   else if (state) where.push("NOT withdrawn", "status=" + bind(str(state)));
   else if (mine) where.push("NOT withdrawn", "status IN ('active','deferred')");
-  if (!mine && input.get("free") === "1" && v.role !== "guest")
+  if (!mine && input.get("free") === "1")
     where.push("assignee IS NULL", "status='open'", "NOT withdrawn");
   if (input.has("severity") && input.get("severity") !== "")
     where.push("severity=" + bind(integer(input.get("severity"), 3, 0)));
@@ -180,12 +182,12 @@ export async function listIssues(q: Query, v: Viewer, input: URLSearchParams, id
     ref = bind(str(term, 500));
     // Only collaborators see current links and fix revisions on the card.
     const projectMatch = v.role === "guest" ? "" : `
-      strpos(lower(${projectWork(v)}),lower(${ref}))>0 OR
       (resolution <> 'duplicate' AND strpos(lower(fix_revision),lower(${ref}))>0)
       OR EXISTS (SELECT 1 FROM tracker_issue_links l WHERE l.issue_id=tracker_issues.id
         AND (strpos(lower(l.url),lower(${ref}))>0 OR strpos(lower(l.note),lower(${ref}))>0)) OR `;
     lexical =
-      "(" + projectMatch + "strpos(lower(source_id||' '||component||' '||title||' '||description),lower(" +
+      `(strpos(lower(${projectWork(v)}),lower(${ref}))>0 OR ` +
+      projectMatch + "strpos(lower(source_id||' '||component||' '||title||' '||description),lower(" +
         ref +
         "))>0 OR to_tsvector('simple',title||' '||description) @@ plainto_tsquery('simple'," +
         ref +
@@ -204,6 +206,9 @@ export async function listIssues(q: Query, v: Viewer, input: URLSearchParams, id
   }
   const sorts: Record<string, string> = {
     id: "id",
+    assignee: "assignee",
+    project_state: "project_work",
+    priority: ranked ? "eligible.project_priority" : "tracker_issues.project_priority",
     severity: "severity",
     component: "component",
     bug_type: "bug_type",
@@ -215,11 +220,6 @@ export async function listIssues(q: Query, v: Viewer, input: URLSearchParams, id
     title: "title",
   };
   if (!projectScoped(v)) sorts.updated = "updated_at";
-  if (v.role !== "guest") {
-    sorts.assignee = "assignee";
-    sorts.project_state = "project_work";
-    sorts.priority = ranked ? "eligible.project_priority" : "tracker_issues.project_priority";
-  }
   const order = (input.get("sort") || "-severity,source")
     .split(",")
     .slice(0, 5)

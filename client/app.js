@@ -347,8 +347,10 @@ function nav(active = "", listTitle = "", total) {
   }
   headerSection = section;
 
-  const sections = [["all", "/", "Issues"]];
-  if (collaborator()) sections.push(["review", "/?project_state=review", "Verification queue"]);
+  const sections = [
+    ["all", "/", "Issues"],
+    ["review", "/?project_state=review", "Verification queue"],
+  ];
   if (authorized()) {
     sections.push(
       ["mine", "/?view=mine", "My issues"],
@@ -642,7 +644,7 @@ function list({ params, key, result, catalog, components }) {
   }
   const form =
     select("project", "Project", projectOptions(), params.get("project"), true) +
-    (collaborator() ? select("project_state","Stage",Object.entries(projectStates),params.get("project_state"),true) : "") +
+    select("project_state","Stage",Object.entries(projectStates),params.get("project_state"),true) +
     select("component", "Component", componentOptions(components, params.get("component")), params.get("component"), true) +
     '<label class="search">Search<input name="q" type="search" placeholder="ID, description, or component…" value="' +
     esc(params.get("q")) +
@@ -665,7 +667,7 @@ function list({ params, key, result, catalog, components }) {
   const extra =
     bugTypeInput("bug_type", params.get("bug_type") || "", "filter-bug-types") +
     field("version", "Version", params.get("version")) +
-    (collaborator() ? field("assignee", "Assignee", params.get("assignee")) : "") +
+    field("assignee", "Assignee", params.get("assignee")) +
     (authorized()
       ? select(
           "iteration",
@@ -675,10 +677,9 @@ function list({ params, key, result, catalog, components }) {
           true,
         )
       : "") +
-    (collaborator() ? checkbox("free", "Unassigned only", params.get("free") === "1") : "");
+    checkbox("free", "Unassigned only", params.get("free") === "1");
   const sortOrder = query => (query.get("sort") || "").split(",").filter(Boolean);
   const sortOpt = Object.entries(sortFields)
-    .filter(([k]) => collaborator() || !["priority", "assignee", "project_state"].includes(k))
     .filter(([k]) => authorized() || k !== "updated")
     .flatMap(([k, v]) => [
       [k, v + " ↑"],
@@ -697,10 +698,10 @@ function list({ params, key, result, catalog, components }) {
     sortHeading(["component", "Component"]) +
     sortHeading(["bug_type", "Bug type"]) +
     sortHeading(["severity", "Severity"]) +
-    (collaborator() ? sortHeading(["priority", "Project<br>priority"]) : "") +
+    sortHeading(["priority", "Project<br>priority"]) +
     sortHeading(["status", "Status"]) +
-    (collaborator() ? sortHeading(["project_state", "Stage"]) : "") +
-    (collaborator() ? sortHeading(["assignee", "Assignee"]) : "") +
+    sortHeading(["project_state", "Stage"]) +
+    sortHeading(["assignee", "Assignee"]) +
     sortHeading(["version", "Version"]) + "</tr>";
   updateListNav();
   app.innerHTML =
@@ -730,7 +731,6 @@ function list({ params, key, result, catalog, components }) {
     pagination("below");
   const pageForm = document.querySelector("#filters");
   function syncAssignmentControls() {
-    if (!pageForm.elements.assignee) return;
     const mine = params.get("view") === "mine";
     pageForm.elements.assignee.disabled = mine;
     pageForm.elements.free.disabled = mine;
@@ -1124,22 +1124,16 @@ function issueRows(rows) {
         "</td><td>" + issueValue(r, "bug_type") +
         '</td><td class="severity-cell">' +
         issueValue(r, "severity") +
-        (collaborator() ? '</td><td class="priority-cell" data-issue="' + r.id + '">' + issueValue(r, "project_priority") : "") +
+        '</td><td class="priority-cell" data-issue="' + r.id + '">' + issueValue(r, "project_priority") +
         '</td><td><span class="badge ' +
         esc(r.status) +
         '">' +
         esc(issueStatus(r)) +
         "</span></td>" +
-        (collaborator() ? '<td class="project-work">' + workLabels(r) + "</td>" : "") +
-        (collaborator()
-          ? "<td>" +
-            issueValue(r, "assignee") +
-            (authorized() && r.next_step
-              ? '<div class="list-note">' + esc(r.next_step) + "</div>"
-              : "") +
-            "</td>"
-          : "") +
-        "<td>" +
+        '<td class="project-work">' + workLabels(r) + "</td>" +
+        "<td>" + issueValue(r, "assignee") +
+        (authorized() && r.next_step ? '<div class="list-note">' + esc(r.next_step) + "</div>" : "") +
+        "</td><td>" +
         issueValue(r, "version") +
         "</td></tr>",
     )
@@ -1842,7 +1836,8 @@ function renderIssue(data) {
     '<aside class="card"><dl class="kv">' +
     kv("Status", issueStatus(r)) +
     editable("severity") + editable("component") + editable("bug_type") + editable("version") +
-    (collaborator() ? editable("assignee") : "") +
+    editable("assignee") +
+    (me.role === "guest" ? editable("project_priority") + kv("Stage", r.project_work) : "") +
     (internal ? kv("Next step", r.next_step) + editable("iteration_id") : "") +
     (me.role === "owner" ? editable("guest_visible") : "") +
     "</dl>" +

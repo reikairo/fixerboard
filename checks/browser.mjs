@@ -1371,6 +1371,10 @@ try {
   await page.getByText("More filters and sorting").click();
   const filterPicker = page.locator("#filters").getByLabel("Component", { exact: true });
   const headings = page.locator(".table-wrap thead");
+  const columns = view => view.locator(".table-wrap thead [data-sort]")
+    .evaluateAll(buttons => buttons.map(button => button.dataset.sort));
+  const ownerColumns = await columns(page);
+  for (const key of ["priority", "project_state", "assignee"]) assert(ownerColumns.includes(key));
   const priorityHeading = headings.getByRole("button", { name: "Sort by Project priority" });
   const gutters = new Map();
   const titleShares = new Map();
@@ -2056,6 +2060,10 @@ try {
   const reader = await guest.newPage();
   await reader.goto(share);
   await expect(reader.locator('#filters [name="component"] option')).toHaveText(["All", "Index", "Search"]);
+  assert.deepEqual(await columns(reader), ownerColumns);
+  await expect(reader.locator(".table-wrap [data-inline]")).toHaveCount(0);
+  await expect(reader.locator('#filters [name="project_state"], #filters [name="assignee"], #filters [name="free"]')).toHaveCount(3);
+  await expect(reader.getByRole("link", { name: "Verification queue" })).toBeVisible();
   assert.equal((await guest.request.get(origin + "/api/statistics")).status(), 403);
   assert.equal((await guest.request.post(origin + "/api/bug-types/dictionary", { headers:{Origin:origin}, data:{} })).status(),403);
   const guestHelp = await guest.newPage();
@@ -2279,6 +2287,7 @@ try {
   await memberPage.locator("textarea[name=references]").fill(ownId + " " + secondId);
   await memberPage.getByRole("button",{name:"Select issues",exact:true}).click();
   await expect(memberPage.locator("tbody tr")).toHaveCount(2);
+  assert.deepEqual(await columns(memberPage), ownerColumns);
   await memberPage.getByRole("button",{name:"Set field…"}).click();
   await expect(memberPage.getByLabel("Field",{exact:true}).locator("option")).toHaveText(
     ["Project priority","Bug type","Taken up by project","Information requested","GitHub issue or PR","Assignee"]);

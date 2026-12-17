@@ -19,12 +19,14 @@ Owners can use **Needs definition** to find labels already in use. Choose **Defi
 
 ### Coordinate work
 
-- **Guests** can read shared issues in one project. If you received a maintainer invitation, open it and register your passkey to use the project controls.
+Every role sees the same columns. Use **Stage** to find issues awaiting verification or sort by **Project priority** or **Assignee**.
+
+- **Guests** can read shared issues in one project. The **Verification queue** follows the same access rules. If you received a maintainer invitation, open it and register your passkey to use the project controls.
 - **Project maintainers** can set the bug type and project priority, comment, link a GitHub issue or pull request, choose **Take up** or **Request information**, and submit a fix. Taking up a report signals project work and leaves the assignee unchanged.
 - **Team members** can use **Claim issue** on available work. Check **My issues** to resume it. **Defer** keeps the assignment and records where to continue. **Release** makes the issue available again.
 - **Owners** manage projects and import prefixes in **Projects**, and invitations, guest links and passkeys in **Access**.
 
-Owners and project maintainers can edit **Assignee** in the list or on a card. Use **Set field…** for several issues. Type a name, team or any other text up to 100 characters. No account is required. The team and maintainers see the same value. Guests cannot see it. Assigning someone marks the issue in progress. Clear the field to return it to open. Completed and withdrawn issues keep their assignment.
+Owners and project maintainers can edit **Assignee** in the list or on a card. Use **Set field…** for several issues. Type a name, team or any other text up to 100 characters. No account is required. Everyone who can read the issue can see the assignee. Assigning someone marks the issue in progress. Clear the field to return it to open. Completed and withdrawn issues keep their assignment.
 
 ### Verify a fix
 

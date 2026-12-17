@@ -475,16 +475,20 @@ test("maintainers can assign free text only on shared issues in their project", 
   assert.equal(internal.issue.next_step, "Private next step");
   assert.equal(internal.history.at(-1).actor, "Coordinator (project maintainer)");
   const current = await read();
-  const list = await listIssues(db, maint, new URLSearchParams({ assignee, sort: "assignee" }));
-  assert.equal(list.total, 1);
-  for (const row of [current, list.rows[0]]) {
-    assert.equal(row.assignee, assignee);
-    for (const key of ["next_step", "verifier", "iteration_id", "guest_visible"]) assert.ok(!(key in row));
-  }
   const visitor = { ...guest, project };
-  assert.ok(!JSON.stringify(await detail(db, visitor, id)).includes(assignee));
-  assert.ok(!("assignee" in (await listIssues(db, visitor, new URLSearchParams())).rows[0]));
-  assert.deepEqual((await listIssues(db, maint, new URLSearchParams("free=1"))).rows.map(r => r.id), [second.id]);
+  for (const who of [maint, visitor]) {
+    const list = await listIssues(db, who, new URLSearchParams({ assignee, sort: "assignee" }));
+    assert.equal(list.total, 1);
+    for (const row of [(await detail(db, who, id)).issue, list.rows[0]]) {
+      assert.equal(row.assignee, assignee);
+      for (const key of ["next_step", "verifier", "iteration_id", "guest_visible"]) assert.ok(!(key in row));
+      if (who === visitor) {
+        for (const key of ["revision", "submission", "resolution", "fix_revision", "project_contact"])
+          assert.ok(!(key in row));
+      }
+    }
+    assert.deepEqual((await listIssues(db, who, new URLSearchParams("free=1"))).rows.map(r => r.id), [second.id]);
+  }
   await assert.rejects(act(one, id, "assign", { assignee }), { status: 403 });
   await assert.rejects(act(maint, id, "reviewer", { name: one.name }), { status: 403 });
   await assert.rejects(assign(undefined), { status: 400 });
@@ -496,7 +500,16 @@ test("maintainers can assign free text only on shared issues in their project", 
   await assert.rejects(batch(db, maint, { ...update, ...preview }), { status: 409 });
   assert.deepEqual(await batch(db, maint, update), { updated: 2, unchanged: 0 });
   assert.deepEqual(await batch(db, maint, update), { updated: 0, unchanged: 2 });
+  await act(maint, id, "priority", { priority: "10" });
+  await act(maint, second.id, "priority", { priority: "2" });
+  assert.equal((await detail(db, visitor, id)).issue.project_priority, "10");
+  const byPriority = who => listIssues(db, who, new URLSearchParams("sort=priority"), ids);
+  for (const who of [owner, one, maint, visitor]) {
+    assert.deepEqual((await byPriority(who)).rows.map(r => r.project_priority), ["2", "10"]);
+  }
   await act(owner, second.id, "visibility", { visible: false });
+  const selected = await listIssues(db, visitor, new URLSearchParams("sort=priority"), [...ids, outside.id]);
+  assert.deepEqual(selected.rows.map(r => r.id), [id]);
   for (const other of [second.id, outside.id]) {
     await assert.rejects(act(maint, other, "assign", { assignee }), { status: 404 });
     await assert.rejects(batch(db, maint, { ...update, ids: [id, other], assignee: "" }), { status: 404 });
@@ -1249,15 +1262,22 @@ test("GitHub closures flag the verification queue independently of submitted fix
   for (const field of ["status","project_state","fix_revision","submission","assignee","revision"])
     assert.equal(current[field],before[field]);
   assert.equal((await detail(db,owner,a)).issue.status,"open");
-  assert.equal((await detail(db,guest,a)).issue.project_work,undefined);
+  assert.equal((await detail(db,guest,a)).issue.project_work,"Closed on GitHub");
+  assert.equal((await detail(db,guest,b)).issue.project_work,current.project_work);
+  assert.equal((await detail(db,guest,c)).issue.project_work,null);
   assert.equal((await detail(db,guest,a)).issue.github_closures,undefined);
-  assert.deepEqual(await list(guest,{q:"Closed on GitHub"}),[]);
-  await assert.rejects(list(guest,{sort:"project_state"}));
-  for (const mode of ["text","combined"]) {
-    const find = (sort) => list(maint,{q:"closed ON github",mode,sort});
-    assert.deepEqual((await find("project_state")).map(r=>r.id),[a,b]);
-    assert.deepEqual((await find("-project_state")).map(r=>r.id),[b,a]);
+  assert.deepEqual(await queue(guest),[a,b]);
+  for (const who of [maint,guest]) {
+    for (const mode of ["text","combined"]) {
+      const find = sort => list(who,{q:"closed ON github",mode,sort});
+      assert.deepEqual((await find("project_state")).map(r=>r.id),[a,b]);
+      assert.deepEqual((await find("-project_state")).map(r=>r.id),[b,a]);
+    }
   }
+  await act(owner,b,"visibility",{visible:false});
+  assert.deepEqual(await queue(guest),[a]);
+  assert.deepEqual((await list(guest,{q:"Closed on GitHub"})).map(r=>r.id),[a]);
+  await act(owner,b,"visibility",{visible:true});
   const delay = await poll({},429,{"retry-after":"180"});
   assert(delay > 175000 && delay <= 180000);
   await poll({},404);
