@@ -79,7 +79,7 @@ Save a GitHub issue as a link or fetch a local snapshot of its description and d
 
 The server checks public GitHub issues linked to open reports, including existing links, public snapshots and imported Markdown references such as `[Original Engine issue #42](https://github.com/example/engine/issues/42)`. The number in the label must match the URL. A GitHub closure adds the report to **Verification queue** without changing its status, assignment or submitted fix. Reopening the GitHub issue removes that signal. Pull requests, incidental mentions, completed reports and withdrawn reports are excluded.
 
-Checks use anonymous requests to api.github.com. They send the repository and issue number, never the report text or the owner's import token. Each distinct URL costs one request. The server checks for due work every minute, prioritizes unchecked links, revisits each URL after at least an hour and backs off at the GitHub rate limit. Large queues can take several hours. Failed reads preserve the last known state. The monitor does not refresh saved discussions or their visibility.
+Checks use anonymous requests to api.github.com. They send the repository and issue number, never the report text or the owner's import token. Each distinct URL costs one request. The monitor sends at most one request every two minutes (30 per hour) across all projects sharing the database. It prioritizes unchecked links and revisits each URL after at least an hour. GitHub rate limits can extend the wait. Both the normal interval and longer waits survive restarts. Failed reads preserve the last known state. The monitor does not refresh saved discussions or their visibility.
 
 ## Agent access
 

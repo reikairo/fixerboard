@@ -144,6 +144,12 @@ ALTER TABLE tracker_issues ADD COLUMN IF NOT EXISTS original_github_issue text
   GENERATED ALWAYS AS (lower((regexp_match(description,
     $pattern$\[Original (?:[a-zA-Z0-9_.-]+ )?issue #([1-9][0-9]*)\]\((https://github[.]com/[a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+/issues/\1)/?\)$pattern$, 'i'))[2])) STORED;
 
+CREATE TABLE IF NOT EXISTS tracker_github_poll (
+  singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+  next_at timestamptz NOT NULL
+);
+INSERT INTO tracker_github_poll(next_at) VALUES ('epoch') ON CONFLICT DO NOTHING;
+
 CREATE TABLE IF NOT EXISTS tracker_github_status (
   url text PRIMARY KEY,
   checked_at timestamptz NOT NULL DEFAULT now(),

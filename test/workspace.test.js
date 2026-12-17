@@ -1226,16 +1226,14 @@ test("GitHub closures flag the verification queue independently of submitted fix
   const first = "2026-02-13T11:10:00Z", second = "2026-02-14T12:00:00Z";
   const closed = {number:57,state:"closed",closed_at:first,state_reason:"not_planned"};
   async function poll(body, status=200, headers={}) {
+    await db.rows("UPDATE tracker_github_poll SET next_at='epoch'");
     await db.rows("UPDATE tracker_github_status SET checked_at=now()-interval '2 hours' WHERE url=$1",[url]);
-    let calls = 0;
+    const calls = [];
     const delay = await pollGitHub(db,signal,async (path,opts) => {
-      calls++;
-      assert.equal(path,"https://api.github.com/repos/example/demo/issues/57");
-      assert.equal(opts.redirect,"error");
-      assert(!new Headers(opts.headers).has("authorization"));
+      calls.push([path,opts.redirect,new Headers(opts.headers).has("authorization")]);
       return Response.json(body,{status,headers});
     });
-    assert.equal(calls,1);
+    assert.deepEqual(calls,[["https://api.github.com/repos/example/demo/issues/57","error",false]]);
     return delay;
   }
   await poll({...closed,pull_request:{}});
@@ -1260,7 +1258,8 @@ test("GitHub closures flag the verification queue independently of submitted fix
     assert.deepEqual((await find("project_state")).map(r=>r.id),[a,b]);
     assert.deepEqual((await find("-project_state")).map(r=>r.id),[b,a]);
   }
-  assert.equal(await poll({},429,{"retry-after":"180"}),180000);
+  const delay = await poll({},429,{"retry-after":"180"});
+  assert(delay > 175000 && delay <= 180000);
   await poll({},404);
   assert.deepEqual(await queue(owner),ids);
   const decision = {url,closed_at:first,note:"Reproduced on current version"};
@@ -1282,4 +1281,47 @@ test("GitHub closures flag the verification queue independently of submitted fix
   assert.deepEqual(await queue(owner),[a]);
   await act(one,a,"setField",{field:"description",value:"[Original Demo issue #58](" + url + ")"});
   assert.deepEqual(await queue(owner),[]);
+});
+
+test("GitHub checks share a two-minute interval across workers, failures and restarts", async () => {
+  const { pollGitHub } = await import("../src/github-monitor.ts");
+  for (const n of [71,72,73]) {
+    const card = await create("Monitor " + n);
+    await act(one,card.id,"link",{url:"https://github.com/example/demo/issues/" + n});
+  }
+  const due = () => db.rows("UPDATE tracker_github_poll SET next_at='epoch'");
+  const calls = [];
+  let reply = () => { throw new Error("offline"); };
+  const poll = () => pollGitHub(db,new AbortController().signal,async path => {
+    const number = Number(path.split("/").pop());
+    calls.push(number);
+    return reply(number);
+  });
+  await due();
+  const delays = await Promise.all([poll(),poll()]);
+  assert.deepEqual(calls,[71]);
+  assert(delays.every(ms=>ms>115000 && ms<=120000));
+  await db.rows("UPDATE tracker_github_poll SET next_at=clock_timestamp()+interval '10 seconds'");
+  const remaining = await poll();
+  assert(remaining>0 && remaining<=10000);
+  assert.deepEqual(calls,[71]);
+  await due();
+  reply = () => new Response(null,{status:403,headers:{"retry-after":"10"}});
+  const short = await poll();
+  assert(short>115000 && short<=120000);
+  await due();
+  reply = () => new Response(null,{status:429,headers:{"retry-after":"300"}});
+  assert(await poll()>295000);
+  await migrate(db);
+  assert(await poll()>290000);
+  assert.deepEqual(calls,[71,72,72]);
+  await due();
+  reply = number => Response.json({number,state:"open"},{headers:{
+    "x-ratelimit-remaining":"5","x-ratelimit-reset":String(Math.floor(Date.now()/1000)+600),
+  }});
+  assert(await poll()>595000);
+  assert(await poll()>595000);
+  await due();
+  await poll();
+  assert.deepEqual(calls,[71,72,72,72,73]);
 });
