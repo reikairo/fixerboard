@@ -1401,8 +1401,16 @@ try {
       const cell = getComputedStyle(finding);
       const title = getComputedStyle(finding.querySelector("a"));
       const ctx = document.createElement("canvas").getContext("2d");
+      const bugType = wrap.querySelector("td .type-value .inline-value");
+      const typeCell = bugType.closest("td");
+      const typeStyle = getComputedStyle(bugType);
+      const typePadding = getComputedStyle(typeCell);
+      ctx.font = typeStyle.fontWeight + " " + typeStyle.fontSize + " " + typeStyle.fontFamily;
+      const typeMinimum = 5 * ctx.measureText("0").width;
       ctx.font = title.fontWeight + " " + title.fontSize + " " + title.fontFamily;
       return {
+        typeMinimum,
+        typeSpace: typeCell.getBoundingClientRect().width - parseFloat(typePadding.paddingLeft) - parseFloat(typePadding.paddingRight),
         openFits: statusText.getClientRects().length === 1 && badge.left >= statusCell.left && badge.right <= statusCell.right,
         titleMinimum: 25 * ctx.measureText("0").width,
         titleSpace: finding.getBoundingClientRect().width - parseFloat(cell.paddingLeft) - parseFloat(cell.paddingRight),
@@ -1421,6 +1429,8 @@ try {
     assert(await page.locator(".issue-table").getByText("Medium", {exact: true}).evaluate(fitsOnOneLine),
       "Medium must fit on one line inside the editable cell at " + width);
     assert(layout.titleSpace + 0.5 >= layout.titleMinimum, "Title column narrower than 25 characters at " + width);
+    assert(layout.typeSpace + 0.5 >= layout.typeMinimum,
+      "Bug type has " + layout.typeSpace + "px for the value, expected at least " + layout.typeMinimum + "px at " + width);
     if (width >= 700) {
       assert(layout.overflow <= 1, "Issue columns overflow at " + width);
       assert.deepEqual(layout.clippedHeadings, [], "Clipped issue headings at " + width);

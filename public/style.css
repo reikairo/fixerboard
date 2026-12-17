@@ -804,6 +804,10 @@ th .column-sort:only-child {
   .issue-table input[type="checkbox"] { margin-inline: 0; }
 }
 .issue-table td { overflow-wrap: anywhere; }
+.issue-table .type-value {
+  display: block;
+  min-inline-size: 5ch;
+}
 .issue-table .badge:not(.open) { white-space: normal; }
 .issue-table .inline-value { max-width: 100%; padding-inline: 0; }
 .issue-table .inline-editor { width: 100%; contain: inline-size; }
