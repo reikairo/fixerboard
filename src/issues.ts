@@ -227,7 +227,7 @@ export async function listIssues(q: Query, v: Viewer, input: URLSearchParams, id
       const desc = k.startsWith("-");
       const key = desc ? k.slice(1) : k;
       check(Object.hasOwn(sorts, key), "Unknown sort field");
-      return sorts[key] + (desc ? " DESC" : " ASC") + " NULLS LAST";
+      return sorts[key] + (desc ? " DESC NULLS LAST" : " ASC NULLS FIRST");
     });
   const page = integer(input.get("page") || 1, 1000000);
   const include = input.get("include");

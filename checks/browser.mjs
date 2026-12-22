@@ -2423,6 +2423,12 @@ try {
   ).toBeVisible();
   await db.rows(`INSERT INTO tracker_github_status(url, closed_at, reason)
     VALUES('https://github.com/example/engine/issues/77','2026-01-01T12:00:00Z','not_planned')`);
+  await manager.goto(origin + "/?project=Example+Engine&q=Maintainer+verification+flow");
+  const stageHeading = manager.getByRole("button", { name: "Sort by Stage" });
+  await stageHeading.click();
+  await expect(manager.locator(".project-work")).toHaveText(["—", "Closed on GitHub"]);
+  await stageHeading.click();
+  await expect(manager.locator(".project-work")).toHaveText(["Closed on GitHub", "—"]);
   await manager.goto(origin + "/?project_state=review");
   await expect(manager.locator(".project-work")).toHaveText("Closed on GitHub");
   await manager.getByRole("button", { name: "Sort by Stage" }).first().click();

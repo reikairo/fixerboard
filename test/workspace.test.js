@@ -585,6 +585,21 @@ test("a stale maintainer cannot remove a replacement link with a different note"
   assert.deepEqual((await detail(db, maint, id)).links, []);
 });
 
+test("missing issue values sort below filled values in each sort column", async () => {
+  const a = (await create("No priority")).id;
+  const b = (await create("Zero priority")).id;
+  const c = (await create("Assigned")).id;
+  await act(owner, b, "priority", { priority: "0" });
+  await act(owner, c, "priority", { priority: "2" });
+  await act(one, c, "claim");
+  const sorted = async sort => (await listIssues(db, owner, new URLSearchParams({ sort }), [a,b,c]))
+    .rows.map(row => row.id);
+  assert.deepEqual(await sorted("priority"), [a,b,c]);
+  assert.deepEqual(await sorted("-priority"), [c,b,a]);
+  assert.deepEqual(await sorted("assignee,-priority"), [b,a,c]);
+  assert.deepEqual(await sorted("-assignee,priority"), [c,a,b]);
+});
+
 test("comments retain Markdown whitespace but reject blank text", async () => {
   const { id } = await create("Code sample");
   const body = "    alpha()\n    beta()  ";
@@ -1217,7 +1232,7 @@ test("GitHub closures flag the verification queue independently of submitted fix
   const url = "https://github.com/example/demo/issues/57";
   const a = (await create("Imported report")).id;
   const b = (await create("Linked report")).id;
-  const c = (await create("Hidden snapshot")).id;
+  const c = (await create("Report with hidden snapshot")).id;
   const maint = { role:"maintainer", name:"Maintainer", project, id:1 };
   const ids = [a,b,c];
   await act(one,a,"setField",{field:"description",value:
@@ -1269,6 +1284,9 @@ test("GitHub closures flag the verification queue independently of submitted fix
   assert.deepEqual(await queue(guest),[a,b]);
   for (const who of [maint,guest]) {
     for (const mode of ["text","combined"]) {
+      const all = sort => list(who,{q:"report",mode,sort});
+      assert.deepEqual((await all("project_state")).map(r=>r.id),[c,a,b]);
+      assert.deepEqual((await all("-project_state")).map(r=>r.id),[b,a,c]);
       const find = sort => list(who,{q:"closed ON github",mode,sort});
       assert.deepEqual((await find("project_state")).map(r=>r.id),[a,b]);
       assert.deepEqual((await find("-project_state")).map(r=>r.id),[b,a]);
