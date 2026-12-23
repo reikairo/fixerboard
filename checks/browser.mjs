@@ -187,10 +187,10 @@ async function checkIssueEdits(owner, origin) {
     await expect(cell.getByRole("button")).toHaveText(value);
   }
   await saveText(component, "Rendering");
-  await expect(options).toHaveText(["All", "Index", "Rendering"]);
+  await expect(options).toHaveText(["All", "—", "Index", "Rendering"]);
   await saveText(description, "Edited preview");
   await saveText(component, "Combat");
-  await expect(options).toHaveText(["All", "Combat", "Index"]);
+  await expect(options).toHaveText(["All", "—", "Combat", "Index"]);
 
   const priority = row.locator(".priority-cell");
   await priority.getByRole("button").click();
@@ -385,6 +385,10 @@ async function checkSelectionEdits(owner, origin) {
   await page.goBack();
   await expect(page.getByRole("heading", { name: "Sprint 7" })).toBeVisible();
   await expect(page.locator(".finding")).toHaveCount(2);
+  await page.locator("#filters [name=iteration]").selectOption({ label:"—" });
+  await page.locator(".sorts button").click();
+  await page.waitForURL(url => url.pathname === "/" && url.searchParams.get("iteration") === "none");
+  await expect(page.locator("#filters [name=iteration]")).toHaveValue("none");
 
   await page.goto(list);
   await page.locator("#show-selected").click();
@@ -1478,15 +1482,15 @@ try {
       }
     }
   }
-  await expect(filterPicker.locator("option")).toHaveText(["All", "Index", "Search"]);
+  await expect(filterPicker.locator("option")).toHaveText(["All", "—", "Index", "Search"]);
   const projectPicker = page.locator("#filters").getByLabel("Project", { exact: true });
   await filterPicker.selectOption("Search");
   await projectPicker.selectOption("Workbench");
-  await expect(filterPicker.locator("option")).toHaveText(["All", "Combat", "Index"]);
+  await expect(filterPicker.locator("option")).toHaveText(["All", "—", "Combat", "Index"]);
   await expect(filterPicker).toHaveValue("");
   await filterPicker.selectOption("Index");
   await projectPicker.selectOption("");
-  await expect(filterPicker.locator("option")).toHaveText(["All", "Combat", "Index", "Search"]);
+  await expect(filterPicker.locator("option")).toHaveText(["All", "—", "Combat", "Index", "Search"]);
   await projectPicker.selectOption("Example Engine");
   await expect(filterPicker).toHaveValue("Index");
   await filterPicker.selectOption("Search");
@@ -2059,7 +2063,7 @@ try {
   const guest = await browser.newContext({ hasTouch: true });
   const reader = await guest.newPage();
   await reader.goto(share);
-  await expect(reader.locator('#filters [name="component"] option')).toHaveText(["All", "Index", "Search"]);
+  await expect(reader.locator('#filters [name="component"] option')).toHaveText(["All", "—", "Index", "Search"]);
   assert.deepEqual(await columns(reader), ownerColumns);
   await expect(reader.locator(".table-wrap [data-inline]")).toHaveCount(0);
   await expect(reader.locator('#filters [name="project_state"], #filters [name="assignee"], #filters [name="free"]')).toHaveCount(3);
@@ -2429,6 +2433,35 @@ try {
   await expect(manager.locator(".project-work")).toHaveText(["—", "Closed on GitHub"]);
   await stageHeading.click();
   await expect(manager.locator(".project-work")).toHaveText(["Closed on GitHub", "—"]);
+  const filters = manager.locator("#filters");
+  const stage = filters.locator("[name=project_state]");
+  await stage.selectOption({label:"—"});
+  await filters.getByRole("button", {name:"Search", exact:true}).click();
+  await expect(manager.locator(".project-work")).toHaveText(["—"]);
+  await manager.reload();
+  await expect(stage).toHaveValue("none");
+  await expect(manager.locator(".project-work")).toHaveText(["—"]);
+  await stage.selectOption({label:"All"});
+  await filters.getByRole("button", {name:"Search", exact:true}).click();
+  await expect(manager.locator(".project-work")).toHaveCount(2);
+  await filters.locator("summary").click();
+  await filters.locator("[name=component]").selectOption({label:"—"});
+  await filters.locator("[name=project]").selectOption("");
+  await filters.locator("[name=free]").selectOption({label:"No assignee"});
+  for (const name of ["empty_version","empty_bug_type","empty_priority"])
+    await filters.locator("[name=" + name + "]").check();
+  await filters.getByRole("button", {name:"Apply"}).click();
+  await manager.waitForURL(url => ["component","version","bug_type","priority"].every(
+    k => url.searchParams.get("empty_" + k) === "1") && url.searchParams.get("free") === "unassigned");
+  await manager.reload();
+  await expect(filters.locator("[name=component] option:checked")).toHaveText("—");
+  for (const name of ["assignee","version","bug_type"])
+    await expect(filters.locator("[name=" + name + "]")).toBeDisabled();
+  await filters.getByRole("button", {name:"Reset"}).click();
+  await manager.waitForURL(origin + "/");
+  await expect(filters.locator("input:checked")).toHaveCount(0);
+  await expect(filters.locator("input:disabled")).toHaveCount(0);
+  await expect(stage).toHaveValue("");
   await manager.goto(origin + "/?project_state=review");
   await expect(manager.locator(".project-work")).toHaveText("Closed on GitHub");
   await manager.getByRole("button", { name: "Sort by Stage" }).first().click();

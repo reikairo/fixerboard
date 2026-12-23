@@ -154,14 +154,20 @@ export async function listIssues(q: Query, v: Viewer, input: URLSearchParams, id
   else fields.assignee = "assignee";
   for (const [key, col] of Object.entries(fields)) {
     const term = input.get(key);
-    if (term)
+    if (key === "iteration" && term === "none") where.push("iteration_id IS NULL");
+    else if (term)
       where.push(
         col + "=" + bind(key === "iteration" ? integer(term) : str(term)),
       );
   }
+  for (const field of ["component", "bug_type", "version"]) {
+    if (input.get("empty_" + field) === "1") where.push(field + "=''");
+  }
+  if (input.get("empty_priority") === "1") where.push("project_priority IS NULL");
   const stage = input.get("project_state");
   if (stage) {
-    if (stage === "review") where.push("(project_state='review' OR " + githubReview(v) + ")");
+    if (stage === "none") where.push(projectWork(v) + " IS NULL");
+    else if (stage === "review") where.push("(project_state='review' OR " + githubReview(v) + ")");
     else if (stage === "github") where.push(githubReview(v));
     else where.push("project_state=" + bind(stage === "submitted" ? "review" : str(stage)));
   }
@@ -171,6 +177,8 @@ export async function listIssues(q: Query, v: Viewer, input: URLSearchParams, id
   else if (mine) where.push("NOT withdrawn", "status IN ('active','deferred')");
   if (!mine && input.get("free") === "1")
     where.push("assignee IS NULL", "status='open'", "NOT withdrawn");
+  if (!mine && input.get("free") === "unassigned")
+    where.push("NULLIF(assignee,'') IS NULL");
   if (input.has("severity") && input.get("severity") !== "")
     where.push("severity=" + bind(integer(input.get("severity"), 3, 0)));
   const term = input.get("q")?.trim();

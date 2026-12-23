@@ -23,6 +23,10 @@ Every role sees the same columns. Use **Stage** to find issues awaiting verifica
 
 Missing values (—) come first in ascending order (↑) and last in descending order (↓). Click the column heading again to reverse the order.
 
+Choose **—** in **Stage** or **Component** to show only reports with a missing value. Choose **All** to remove that filter. A visible **Closed on GitHub** marker counts as a stage.
+
+Under **More filters and sorting**, choose **—** for **Iteration** where available, or select **No bug type**, **No version** or **No project priority**. A priority of zero counts as filled. Under **Assignment**, **No assignee** includes all statuses, while **Open and unassigned** shows only available work.
+
 - **Guests** can read shared issues in one project. The **Verification queue** follows the same access rules. If you received a maintainer invitation, open it and register your passkey to use the project controls.
 - **Project maintainers** can set the bug type and project priority, comment, link a GitHub issue or pull request, choose **Take up** or **Request information**, and submit a fix. Taking up a report signals project work and leaves the assignee unchanged.
 - **Team members** can use **Claim issue** on available work. Check **My issues** to resume it. **Defer** keeps the assignment and records where to continue. **Release** makes the issue available again.

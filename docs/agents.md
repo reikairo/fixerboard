@@ -6,6 +6,8 @@ Use the signed client from the FixerBoard checkout on an enrolled machine. The o
 
 Use `GET /api/issues?project_state=review&sort=project_state` to list the verification queue by stage. Filter by `project_state=github` for upstream closures or `project_state=submitted` for submitted fixes. Search the displayed `project_work` with `q`. The underlying `project_state` changes only through the project workflow.
 
+Use `project_state=none` for an empty displayed stage, including only issues without a visible GitHub closure or project stage. Combine filters with `&`. The other missing-value filters are `empty_component=1`, `empty_bug_type=1`, `empty_version=1`, `empty_priority=1`, `iteration=none` (team only) and `free=unassigned` (all statuses). Use `free=1` for open, unassigned work.
+
 Read `issue.github_closures` on the card. A closure supplies a URL, date and optional reason. Verify the original scenario before submitting a fix. To dismiss a closure, the owner or assigned reviewer posts `action: "keepOpen"` with the observed `url`, `closed_at`, card `revision` and a `note`. This leaves any submitted fix in review.
 
 ```sh

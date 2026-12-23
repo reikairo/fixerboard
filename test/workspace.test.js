@@ -585,6 +585,35 @@ test("a stale maintainer cannot remove a replacement link with a different note"
   assert.deepEqual((await detail(db, maint, id)).links, []);
 });
 
+test("empty filters distinguish missing fields from literals, zero and available work", async () => {
+  const project = "Empty filters";
+  await db.rows("INSERT INTO tracker_projects(name) VALUES($1)", [project]);
+  const a = (await create("Missing values",project)).id;
+  const b = (await create("Literal labels",project)).id;
+  const c = (await create("Withdrawn report",project)).id;
+  const ids = [a,b,c];
+  const [iteration] = await db.rows("INSERT INTO tracker_iterations(project,name) VALUES($1,'Triage') RETURNING id", [project]);
+  await db.rows("UPDATE tracker_issues SET component='' WHERE id=$1", [a]);
+  await db.rows(`UPDATE tracker_issues SET component='none',bug_type='—',version='-',project_priority=0,
+    iteration_id=$1 WHERE id=$2`, [iteration.id,b]);
+  await act(one,b,"claim");
+  await db.rows("UPDATE tracker_issues SET withdrawn=true WHERE id=$1", [c]);
+  const find = async (filters, who = owner) => (await listIssues(db, who,
+    new URLSearchParams({ sort:"id", ...filters }), ids)).rows.map(r => r.id);
+  assert.deepEqual(await find({empty_component:"1"}), [a]);
+  for (const key of ["empty_bug_type","empty_version","empty_priority"]) {
+    assert.deepEqual(await find({[key]:"1"}), [a,c]);
+    assert.deepEqual(await find({[key]:"1",component:"Renderer"}), [c]);
+  }
+  assert.deepEqual(await find({component:"none",bug_type:"—",version:"-"}), [b]);
+  assert.deepEqual(await find({iteration:"none"}), [a,c]);
+  assert.deepEqual(await find({iteration:String(iteration.id)}), [b]);
+  assert.deepEqual(await find({iteration:"none"},{role:"guest",project}), ids);
+  assert.deepEqual(await find({free:"unassigned"}), [a,c]);
+  assert.deepEqual(await find({free:"1"}), [a]);
+  assert.deepEqual(await find({view:"mine",free:"unassigned"},one), [b]);
+});
+
 test("missing issue values sort below filled values in each sort column", async () => {
   const a = (await create("No priority")).id;
   const b = (await create("Zero priority")).id;
@@ -1282,8 +1311,11 @@ test("GitHub closures flag the verification queue independently of submitted fix
   assert.equal((await detail(db,guest,c)).issue.project_work,null);
   assert.equal((await detail(db,guest,a)).issue.github_closures,undefined);
   assert.deepEqual(await queue(guest),[a,b]);
+  assert.deepEqual(await list(owner,{project_state:"none"}),[]);
   for (const who of [maint,guest]) {
     for (const mode of ["text","combined"]) {
+      const empty = await list(who,{q:"report",mode,project_state:"none"});
+      assert.deepEqual(empty.map(r=>r.id),[c]);
       const all = sort => list(who,{q:"report",mode,sort});
       assert.deepEqual((await all("project_state")).map(r=>r.id),[c,a,b]);
       assert.deepEqual((await all("-project_state")).map(r=>r.id),[b,a,c]);

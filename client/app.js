@@ -60,6 +60,7 @@ const authorized = () => me && (me.role === "owner" || me.role === "agent");
 const collaborator = () => me && me.role !== "guest";
 const canAssign = () => me.role === "owner" || me.role === "maintainer";
 const projectStates = {
+  none: "—",
   active: "In progress", question: "Information requested",
   review: "Verification queue", submitted: "Awaiting verification",
   github: "Closed on GitHub", returned: "Returned for work",
@@ -642,10 +643,14 @@ function list({ params, key, result, catalog, components }) {
     if (params.get("project_state") === "review") return nav("review","Verification queue",result.total);
     nav(selectedIteration ? "iteration" : params.get("view") === "mine" ? "mine" : "all", title, result.total);
   }
+  // Component names are trimmed. Keep the picker choice separate from literal names like "—".
+  const emptyComponent = "\nempty";
+  const componentValue = () => params.get("empty_component") === "1" ? emptyComponent : params.get("component");
+  const emptyChecks = ["empty_bug_type", "empty_version", "empty_priority"];
   const form =
     select("project", "Project", projectOptions(), params.get("project"), true) +
     select("project_state","Stage",Object.entries(projectStates),params.get("project_state"),true) +
-    select("component", "Component", componentOptions(components, params.get("component")), params.get("component"), true) +
+    select("component", "Component", [[emptyComponent, "—"], ...componentOptions(components, params.get("component"))], componentValue(), true) +
     '<label class="search">Search<input name="q" type="search" placeholder="ID, description, or component…" value="' +
     esc(params.get("q")) +
     '"></label>' +
@@ -666,18 +671,21 @@ function list({ params, key, result, catalog, components }) {
     );
   const extra =
     bugTypeInput("bug_type", params.get("bug_type") || "", "filter-bug-types") +
+    checkbox("empty_bug_type", "No bug type", params.get("empty_bug_type") === "1") +
     field("version", "Version", params.get("version")) +
+    checkbox("empty_version", "No version", params.get("empty_version") === "1") +
     field("assignee", "Assignee", params.get("assignee")) +
+    select("free", "Assignment", [["unassigned", "No assignee"], ["1", "Open and unassigned"]], params.get("free"), true) +
     (authorized()
       ? select(
           "iteration",
           "Iteration",
-          iterations.map((i) => [i.id, i.project + " · " + i.name]),
+          [["none", "—"], ...iterations.map((i) => [i.id, i.project + " · " + i.name])],
           params.get("iteration"),
           true,
         )
       : "") +
-    checkbox("free", "Unassigned only", params.get("free") === "1");
+    checkbox("empty_priority", "No project priority", params.get("empty_priority") === "1");
   const sortOrder = query => (query.get("sort") || "").split(",").filter(Boolean);
   const sortOpt = Object.entries(sortFields)
     .filter(([k]) => authorized() || k !== "updated")
@@ -730,16 +738,18 @@ function list({ params, key, result, catalog, components }) {
     "</div>" +
     pagination("below");
   const pageForm = document.querySelector("#filters");
-  function syncAssignmentControls() {
+  function syncFilterControls() {
     const mine = params.get("view") === "mine";
-    pageForm.elements.assignee.disabled = mine;
+    pageForm.elements.bug_type.disabled = pageForm.elements.empty_bug_type.checked;
+    pageForm.elements.version.disabled = pageForm.elements.empty_version.checked;
+    pageForm.elements.assignee.disabled = mine || !!pageForm.elements.free.value;
     pageForm.elements.free.disabled = mine;
     if (mine) {
       pageForm.elements.assignee.value = me.name;
-      pageForm.elements.free.checked = false;
+      pageForm.elements.free.value = "";
     }
   }
-  syncAssignmentControls();
+  syncFilterControls();
   const projectPicker = pageForm.elements.project;
   const componentPicker = pageForm.elements.component;
   suggestBugTypes(pageForm.elements.bug_type, () => projectPicker.value);
@@ -749,8 +759,9 @@ function list({ params, key, result, catalog, components }) {
     // Keep the applied filter visible even if its last matching issue was moved.
     if (projectPicker.value === (params.get("project") || "") && params.get("component") &&
         !names.includes(params.get("component"))) names.push(params.get("component"));
-    componentPicker.replaceChildren(new Option("All", ""), ...names.map((name) => new Option(name, name)));
-    if (names.includes(previous)) componentPicker.value = previous;
+    componentPicker.replaceChildren(new Option("All", ""), new Option("—", emptyComponent),
+      ...names.map((name) => new Option(name, name)));
+    if (previous === emptyComponent || names.includes(previous)) componentPicker.value = previous;
   };
   function updateHeadings() {
     const order = sortOrder(params);
@@ -770,12 +781,14 @@ function list({ params, key, result, catalog, components }) {
       projectPicker.value = params.get("project") || "";
       projectPicker.onchange();
     }
-    for (const name of ["component", "bug_type", "q", "mode", "version", "status", "project_state", "severity", "assignee", "iteration"]) {
-      if (edited.has(name) || (name === "component" && edited.has("project"))) continue;
+    if (!edited.has("component") && !edited.has("project")) componentPicker.value = componentValue() || "";
+    for (const name of ["bug_type", "q", "mode", "version", "status", "project_state", "severity", "assignee", "iteration", "free"]) {
+      if (edited.has(name)) continue;
       if (pageForm.elements[name]) pageForm.elements[name].value = params.get(name) || "";
     }
-    if (pageForm.elements.free && !edited.has("free")) pageForm.elements.free.checked = params.get("free") === "1";
-    syncAssignmentControls();
+    for (const name of emptyChecks)
+      if (!edited.has(name)) pageForm.elements[name].checked = params.get(name) === "1";
+    syncFilterControls();
   }
   function updateSortInputs() {
     const order = sortOrder(params);
@@ -793,6 +806,7 @@ function list({ params, key, result, catalog, components }) {
   let searchEdited = false;
   pageForm.oninput = ({ target }) => {
     if (target.name === "q") searchEdited = true;
+    if (target.name === "free" || emptyChecks.includes(target.name)) syncFilterControls();
     pending?.edited.add(target.name);
   };
   const selectionButton = app.querySelector("#show-selected");
@@ -842,12 +856,14 @@ function list({ params, key, result, catalog, components }) {
       "severity",
       "project_state",
       "assignee",
+      "free",
       "iteration",
     ]) {
       const value = k === "q" ? d.get(k).trim() : d.get(k);
-      if (value) p.set(k, value);
+      if (k === "component" && value === emptyComponent) p.set("empty_component", "1");
+      else if (value) p.set(k, value);
     }
-    if (d.has("free")) p.set("free", "1");
+    for (const name of emptyChecks) if (d.has(name)) p.set(name, "1");
     const sort = [
       ...new Set(
         [...d].filter(([name, value]) => /^sort\d+$/.test(name) && value).map(([, value]) => value),
@@ -862,7 +878,7 @@ function list({ params, key, result, catalog, components }) {
     const scopedIteration = /^\/iterations\/(\d+)$/.exec(location.pathname)?.[1];
     let path = location.pathname;
     if (scopedIteration && pageForm.elements.iteration) {
-      path = p.has("iteration") ? "/iterations/" + p.get("iteration") : "/";
+      path = p.has("iteration") && p.get("iteration") !== "none" ? "/iterations/" + p.get("iteration") : "/";
     } else if (scopedIteration) p.set("iteration", scopedIteration);
     navigateList(p, { path });
   };
@@ -1041,7 +1057,8 @@ function list({ params, key, result, catalog, components }) {
     refreshIterations() {
       const picker = pageForm.elements.iteration;
       const value = picker.value;
-      picker.replaceChildren(new Option("All", ""), ...iterations.map(i => new Option(i.project + " · " + i.name, i.id)));
+      picker.replaceChildren(new Option("All", ""), new Option("—", "none"),
+        ...iterations.map(i => new Option(i.project + " · " + i.name, i.id)));
       picker.value = value;
     },
     async refreshComponents() {
@@ -1058,7 +1075,7 @@ function list({ params, key, result, catalog, components }) {
     fieldEdited(field) {
       if (field === "component") void this.refreshComponents();
       const sortKey = field === "project_priority" ? "priority" : field;
-      const affectsRows = field === "assignee" || params.has(field) || params.has("q") ||
+      const affectsRows = field === "assignee" || params.has(field) || params.has("empty_" + sortKey) || params.has("q") ||
         (field === "severity" && !params.get("sort")) ||
         sortOrder(params).some(key => [sortKey, "updated"].includes(key.replace(/^-/, "")));
       if (field && affectsRows) listDirty = true;
